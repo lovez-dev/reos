@@ -1,0 +1,33 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13.9"
+      - name: Install verification tools
+        run: sudo apt-get update && sudo apt-get install -y shellcheck cpio openssh-client
+      - name: Check script syntax and lint
+        run: |
+          bash -n reos.sh
+          bash -n tests/live-download.sh
+          shellcheck -S warning reos.sh tests/live-download.sh
+      - name: Run regression tests
+        run: python3 tests/test_script.py

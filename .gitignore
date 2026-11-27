@@ -1,0 +1,4 @@
+/reos.log
+/tmp/
+__pycache__/
+*.pyc

@@ -1,0 +1,2492 @@
+#!/usr/bin/env bash
+# reos: single-file Debian network reinstall tool.
+# This is the installer source and the release script.
+# SPDX-License-Identifier: MIT
+set -Eeuo pipefail
+export LC_ALL=C
+umask 077
+PROGRAM_VERSION=0.1.0
+WORK=
+LOG_ACTIVE=0
+
+# --- Runtime helpers ---
+
+# Report a fatal error and exit.
+die() {
+    printf 'reos: %s\n' "$*" >&2
+    exit 1
+}
+
+# Write progress to the terminal and active log.
+message() {
+    printf '%s\n' "$*"
+    if (( LOG_ACTIVE )); then
+        printf '[%(%FT%T%z)T] %s\n' -1 "$*" >> /var/log/reos.log
+    fi
+}
+
+# Remove temporary files on exit.
+cleanup() {
+    if [[ -n $WORK && -d $WORK ]]; then
+        rm -rf -- "$WORK"
+    fi
+}
+
+# Require a command before using it.
+need() {
+    command -v "$1" >/dev/null 2>&1 || die "Required command missing: $1"
+}
+
+# Create a private working directory with exit cleanup.
+scratch() {
+    [[ -n $WORK ]] && return 0
+    WORK=$(mktemp -d -t reos.XXXXXXXX)
+    trap cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+}
+
+# --- Options and validation ---
+
+# Initialize options and detected installation state.
+defaults() {
+    HostDependenciesReady=0
+    Suite=stable Mirror='' Proxy='' IP='' Netmask='' Gateway='' DNS='' IPv6='' IPv6Gateway='' IPv6DNS=''
+    Hostname='' Interface=auto Username=root Password='' SSHPort=22 AuthorizedKeysURL=''
+    Disk='' ESPSize=106 SystemSize='' SystemSizeMB=0
+    Install='ca-certificates curl' PostInstall='' Firmware=0
+    SwapSize='' SwapMB=0 Optimize=1 Unattended=1 InstallerSSH=1 Timezone=UTC NTP=''
+    Kernel='' CloudKernel=0 Keyring=''
+    DryRun=0 RebootNow=0 Yes=0 DNSExplicit=0
+    KeepParts=() KeepPaths=() KeepFstab=() Mirrors=()
+    Static=0 EFI=0 DiskLabel=gpt Arch=amd64 NonFreeFirmware=1
+    Interfaces='' ResolvConf='' SecurityRepo='' SecuritySuite='' AuthorizedKeys=''
+    InstallerOnlink=0 InstallerV6Address='' InstallerV6Interface='' InstallerV6Gateway=''
+    InstallerV6Prefix=64 IPPrefix=24 Home=/root KeysB64='' PostInstallB64='' Swap=0
+    PasswordHash='' ReleaseNumber=0 RootDevice='' DiskID='' RootPartUUID=''
+}
+
+# Print commands and supported options.
+usage() {
+    cat <<'HELP'
+reos: reinstall Debian through a one-time GRUB entry
+Usage: bash reos.sh [OPTIONS] | status | logs [firstboot|cleanup|all] | reset
+
+  --version 12|13|stable    Debian release (default: stable)
+  --mirror URL --proxy URL
+  --interface NAME --ip ADDR --netmask MASK --gateway ADDR --dns "ADDR ..."
+  --ipv6 ADDR[/PREFIX] --ipv6-gateway ADDR --ipv6-dns "ADDR ..."
+  --hostname NAME --user NAME --password PASS --ssh-port PORT
+  --authorized-keys-url URL
+  --disk /dev/vda
+  --esp MB --system-size SIZE
+  --keep-part /dev/vda3 (repeatable)
+  --install "PKG ..." --post-install PATH|URL
+  --firmware
+  --swap-size SIZE --timezone ZONE --ntp HOST
+  --cloud-kernel
+  --optimize=false --unattended=false --installer-ssh=false
+  --keyring PATH
+  --dry-run --yes --reboot-now
+  -V, --program-version      Program version
+  -h, --help                 Show this help
+
+Boolean flags accept =true or =false. Preparation requires root and Debian/GRUB2.
+Installation repartitions the target disk. Save credentials before rebooting.
+HELP
+}
+
+# Parse command-line options without changing the host.
+parse() {
+    local raw name val field boolean
+    while (( $# )); do
+        raw=$1
+        shift
+        case $raw in
+            -h|--help|help)
+                usage
+                exit 0
+                ;;
+            -V|--program-version)
+                printf '%s\n' "$PROGRAM_VERSION"
+                exit 0
+                ;;
+        esac
+        [[ $raw == -* ]] || die "Unknown option: $raw"
+        name=${raw#-}
+        name=${name#-}
+        name=${name%%=*}
+        boolean=0
+
+        case $name in
+            version) field=Suite ;;
+            mirror) field=Mirror ;;
+            proxy) field=Proxy ;;
+            ip) field=IP ;;
+            netmask) field=Netmask ;;
+            gateway) field=Gateway ;;
+            dns) field=DNS; DNSExplicit=1 ;;
+            ipv6) field=IPv6 ;;
+            ipv6-gateway) field=IPv6Gateway ;;
+            ipv6-dns) field=IPv6DNS ;;
+            hostname) field=Hostname ;;
+            interface) field=Interface ;;
+            user) field=Username ;;
+            password) field=Password ;;
+            ssh-port) field=SSHPort ;;
+            authorized-keys-url) field=AuthorizedKeysURL ;;
+            disk) field=Disk ;;
+            esp) field=ESPSize ;;
+            system-size) field=SystemSize ;;
+            install) field=Install ;;
+            post-install) field=PostInstall ;;
+            swap-size) field=SwapSize ;;
+            timezone) field=Timezone ;;
+            ntp) field=NTP ;;
+            keyring) field=Keyring ;;
+            keep-part) field=KeepPaths ;;
+            firmware) field=Firmware; boolean=1 ;;
+            optimize) field=Optimize; boolean=1 ;;
+            unattended) field=Unattended; boolean=1 ;;
+            installer-ssh) field=InstallerSSH; boolean=1 ;;
+            cloud-kernel) field=CloudKernel; boolean=1 ;;
+            dry-run) field=DryRun; boolean=1 ;;
+            reboot-now) field=RebootNow; boolean=1 ;;
+            yes) field=Yes; boolean=1 ;;
+            *) die "Unknown option: $raw" ;;
+        esac
+
+        if [[ $raw == *=* ]]; then
+            val=${raw#*=}
+        elif (( boolean )); then
+            val=true
+        else
+            (( $# )) || die "Missing value for --$name"
+            val=$1
+            shift
+        fi
+        if (( boolean )); then
+            case ${val,,} in
+                true|t|1) val=1 ;;
+                false|f|0) val=0 ;;
+                *) die "Invalid boolean for --$name" ;;
+            esac
+        elif [[ $val == *$'\n'* || $val == *$'\r'* ]]; then
+            die "--$name must not contain newlines"
+        fi
+
+        case $field in
+            KeepPaths) KeepPaths+=("$val") ;;
+            Install) [[ -z $val ]] || Install+=" $val" ;;
+            *) printf -v "$field" '%s' "$val" ;;
+        esac
+    done
+}
+
+# Validate IPv4 and convert it to an unsigned integer.
+ipv4_number() {
+    local a b c d number
+    [[ $1 =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+    IFS=. read -r a b c d <<< "$1"
+    a=$((10#$a)); b=$((10#$b)); c=$((10#$c)); d=$((10#$d))
+    (( a < 256 && b < 256 && c < 256 && d < 256 )) || return 1
+    number=$(( a * 16777216 + b * 65536 + c * 256 + d ))
+    printf '%u' "$number"
+}
+
+# Validate IPv6 groups and compressed notation.
+valid_ipv6() {
+    local addr=${1%%%*} left right part count=0
+    local groups=()
+    [[ $addr == *:* && $addr != *[^0-9a-fA-F:]* && $addr != *:::* ]] || return 1
+    if [[ $addr == *::* ]]; then
+        left=${addr%%::*}; right=${addr#*::}; [[ $right != *::* ]] || return 1
+        addr=${left:+$left:}$right
+        IFS=: read -ra groups <<< "$addr"
+        for part in "${groups[@]}"; do [[ $part =~ ^[0-9a-fA-F]{1,4}$ ]] || return 1; ((count+=1)); done
+        (( count < 8 ))
+    else
+        IFS=: read -ra groups <<< "$addr"
+        (( ${#groups[@]} == 8 )) || return 1
+        for part in "${groups[@]}"; do [[ $part =~ ^[0-9a-fA-F]{1,4}$ ]] || return 1; done
+    fi
+}
+
+# Validate a contiguous netmask and return its prefix length.
+mask_prefix() {
+    local n inv p=0
+    n=$(ipv4_number "$1") || die "Invalid netmask: $1"
+    inv=$(( (~n) & 4294967295 )); (( (inv & (inv+1)) == 0 )) || die "Non-contiguous netmask: $1"
+    while (( n )); do ((p+=1)); n=$(( n * 2 % 4294967296 )); done
+    printf '%s' "$p"
+}
+
+# Convert an IPv4 prefix length to a dotted netmask.
+prefix_mask() {
+    local n a b c d
+    n=$(( 4294967296 - 2 ** (32 - $1) ))
+    a=$(( n / 16777216 % 256 ))
+    b=$(( n / 65536 % 256 ))
+    c=$(( n / 256 % 256 ))
+    d=$(( n % 256 ))
+    printf '%d.%d.%d.%d' "$a" "$b" "$c" "$d"
+}
+
+# Parse a supported size in MiB.
+size_mb() {
+    local n unit
+    [[ ${1^^} =~ ^([0-9]{1,7})([MGT])B?$ ]] || die "Invalid size: $1 (use 512M or 10G)"
+    n=$((10#${BASH_REMATCH[1]})); unit=${BASH_REMATCH[2]}
+    case $unit in G) n=$((n*1024));; T) n=$((n*1048576));; esac
+    (( n >= 64 && n <= 1048576 )) || die 'Size must be between 64M and 1T'
+    printf '%s' "$n"
+}
+
+# Validate supported URL schemes and characters.
+valid_url() {
+    local pattern='^https?://([a-zA-Z0-9.-]+|\[[a-fA-F0-9:]+\])(:[0-9]+)?(/[a-zA-Z0-9._~:/%+@=?&-]*)?$'
+    [[ $1 =~ $pattern ]]
+}
+
+# Check installation options before staging files.
+validate() {
+    local value p
+    [[ $Interface =~ ^[a-zA-Z0-9_.:-]{1,15}$ ]] || die 'Invalid --interface'
+    [[ $Username =~ ^[a-z][a-z0-9_-]{0,31}$ ]] || die 'Invalid --user'
+    # Debian Installer rejects names reserved by user-setup, except root login.
+    case $Username in
+        daemon|bin|sys|sync|games|man|lp|mail|news|uucp|proxy|www-data|backup|list|irc|gnats|nobody|\
+        adm|tty|disk|kmem|dialout|fax|voice|cdrom|floppy|tape|sudo|audio|dip|operator|src|shadow|\
+        utmp|video|sasl|plugdev|staff|users|nogroup|netplan|ftn|mysql|tac-plus|alias|qmail|\
+        qmaild|qmails|qmailr|qmailq|qmaill|qmailp|asterisk|vpopmail|vchkpw|slurm|hacluster|\
+        haclient|grsec-tpe|grsec-sock-all|grsec-sock-clt|grsec-sock-srv|grsec-proc|ceph|\
+        opensrf|libvirt-qemu|admin|bind|crontab|cupsys|dcc|dhcp|dictd|dnsmasq|dovecot|\
+        fetchmail|firebird|ftp|fuse|gdm|haldaemon|hplilp|identd|input|jwhois|klog|kvm|lpadmin|\
+        messagebus|mythtv|netdev|powerdev|radvd|render|saned|sbuild|scanner|slocate|ssh|sshd|\
+        ssl-cert|sslwrap|statd|syslog|telnetd|tftpd)
+            die "--user is reserved by Debian Installer: $Username"
+            ;;
+    esac
+    [[ $SSHPort =~ ^[0-9]{1,5}$ ]] && (( 10#$SSHPort >= 1 && 10#$SSHPort <= 65535 )) || die 'Invalid --ssh-port'
+    SSHPort=$((10#$SSHPort))
+    [[ $ESPSize =~ ^[0-9]{1,5}$ ]] && (( 10#$ESPSize >= 106 )) || die '--esp must be at least 106 MB'
+    ESPSize=$((10#$ESPSize))
+    [[ $Timezone =~ ^[a-zA-Z0-9_+/-]+$ && $Timezone != /* && $Timezone != *..* ]] || die 'Invalid --timezone'
+    [[ -z $NTP || $NTP =~ ^[a-zA-Z0-9.:-]+$ ]] || die 'Invalid --ntp'
+    NTP=${NTP:-time.cloudflare.com}
+    [[ -z $Mirror ]] || valid_url "$Mirror" || die 'Invalid --mirror URL'
+    [[ -z $Proxy || $Proxy =~ ^(https?|socks5h?)://[^[:space:]\"\'\;\`\\]+$ ]] || die 'Invalid --proxy URL'
+    [[ -z $AuthorizedKeysURL ]] || valid_url "$AuthorizedKeysURL" || die 'Invalid authorized keys URL'
+    [[ -z $IP ]] || ipv4_number "$IP" >/dev/null || die 'Invalid --ip'
+    [[ -z $Gateway ]] || ipv4_number "$Gateway" >/dev/null || die 'Invalid --gateway'
+    if [[ -n $Netmask ]]; then [[ -n $IP ]] || die '--netmask requires --ip'; mask_prefix "$Netmask" >/dev/null; fi
+    if [[ -n $IPv6 ]]; then
+        valid_ipv6 "${IPv6%/*}" || die 'Invalid --ipv6'
+        p=64; [[ $IPv6 != */* ]] || p=${IPv6##*/}
+        [[ $p =~ ^[0-9]{1,3}$ ]] && (( 10#$p <= 128 )) || die 'Invalid IPv6 prefix'
+    fi
+    [[ -z $IPv6Gateway ]] || { [[ -n $IPv6 ]] && valid_ipv6 "$IPv6Gateway"; } || die '--ipv6-gateway requires --ipv6 and a valid address'
+    for value in $DNS $IPv6DNS; do ipv4_number "$value" >/dev/null || valid_ipv6 "$value" || die "Invalid DNS address: $value"; done
+    [[ $Install != *[^a-zA-Z0-9.+:~\ /_-]* ]] || die 'Invalid package list'
+    for value in $Install; do [[ $value != -* ]] || die 'Package names cannot start with -'; done
+    [[ -z $Disk || $Disk =~ ^/dev/[a-zA-Z0-9_./-]+$ ]] || die 'Invalid --disk'
+    for value in "${KeepPaths[@]}"; do [[ $value =~ ^/dev/[a-zA-Z0-9_./-]+$ ]] || die 'Invalid --keep-part'; done
+    if [[ -n $SwapSize ]]; then SwapMB=$(size_mb "$SwapSize"); SwapSize=${SwapMB}M; Swap=1; fi
+    if [[ -n $SystemSize ]]; then SystemSizeMB=$(size_mb "$SystemSize"); (( SystemSizeMB >= 2048 )) || die '--system-size must be at least 2G'; fi
+}
+
+# --- Downloads and verification ---
+
+# Download a bounded file with the configured transport.
+fetch() {
+    local url=$1 dest=$2 limit=${3:-67108864}
+    local protocols=http,https
+    official_debian_mirror "$url" && protocols=https
+    local args=(--silent --show-error --fail --location --retry 2 --connect-timeout 15 --max-time 1800 --max-filesize "$limit" --proto "=$protocols" --proto-redir "=$protocols")
+    [[ -z $Proxy ]] || args+=(--proxy "$Proxy")
+    curl "${args[@]}" --output "$dest" --url "$url" || return 1
+    [[ $(stat -c %s "$dest") -le $limit ]]
+}
+
+# Read a bounded regular file without following symbolic links.
+read_local() {
+    [[ -f $1 && ! -L $1 ]] || die "Expected a regular file without a symlink: $1"
+    [[ $(stat -c %s "$1") -le 1048576 ]] || die "File exceeds 1 MiB: $1"
+    cat -- "$1"
+}
+
+# Download and validate SSH public keys before boot changes.
+prepare_keys() {
+    local line count=0
+    fetch "$AuthorizedKeysURL" "$WORK/keys.download" 1048576 || die 'Cannot download authorized keys'
+    sed 's/\r$//' "$WORK/keys.download" > "$WORK/keys"
+    while IFS= read -r line || [[ -n $line ]]; do
+        [[ $line =~ ^[[:space:]]*(#|$) ]] && continue
+        [[ $line =~ ^[[:space:]]*(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh.com|sk-ecdsa-sha2-nistp256@openssh.com)[[:space:]] ]] || die 'Expected an OpenSSH public key without authorized_keys options'
+        printf '%s\n' "$line" > "$WORK/key-line"
+        ssh-keygen -l -f "$WORK/key-line" >/dev/null 2>&1 || die 'Invalid SSH public key in authorized keys'
+        ((count+=1))
+    done < "$WORK/keys"
+    (( count )) || die 'Authorized keys contain no SSH public keys'
+    AuthorizedKeys=$(cat "$WORK/keys")
+    KeysB64=$(base64 -w0 "$WORK/keys")
+}
+
+# Select the Debian metadata verification keyring.
+keyring_args() {
+    KeyringArgs=(--homedir "$WORK" --keyring "${Keyring:-/usr/share/keyrings/debian-archive-keyring.gpg}")
+    if [[ -z $Keyring && -f /usr/share/keyrings/debian-role-keys.gpg ]]; then KeyringArgs+=(--keyring /usr/share/keyrings/debian-role-keys.gpg); fi
+}
+
+# Retrieve and verify Debian release metadata.
+release_file() {
+    local base=$1 suite=$2 out=$3 allow_https_missing_key=${4:-0}
+    keyring_args
+    if fetch "$base/dists/$suite/InRelease" "$out.signed" 16777216; then
+        if ! gpgv "${KeyringArgs[@]}" --output "$out" "$out.signed" 2>"$WORK/gpg-error"; then
+            if (( allow_https_missing_key )) && [[ -z $Keyring ]] && official_debian_mirror "$base/dists/$suite/InRelease" && missing_archive_key; then
+                cleartext_release "$out.signed" "$out" || return 1
+                message "Warning: Debian archive key is unavailable; using Debian release metadata over HTTPS from $base"
+            else
+                return 1
+            fi
+        fi
+    else
+        fetch "$base/dists/$suite/Release" "$out" 16777216 || return 1
+        fetch "$base/dists/$suite/Release.gpg" "$out.sig" 1048576 || return 1
+        if ! gpgv "${KeyringArgs[@]}" "$out.sig" "$out" 2>"$WORK/gpg-error"; then
+            if (( allow_https_missing_key )) && [[ -z $Keyring ]] && official_debian_mirror "$base/dists/$suite/Release" && missing_archive_key; then
+                message "Warning: Debian archive key is unavailable; using Debian release metadata over HTTPS from $base"
+            else
+                return 1
+            fi
+        fi
+    fi
+    local code
+    code=$(sed -n 's/^Codename: *//p' "$out")
+    case $suite in stable) [[ $code =~ ^[a-z]+$ ]];; *) [[ $code == "$suite" ]];; esac
+}
+
+# Extract the cleartext payload from signed metadata.
+cleartext_release() {
+    local signed=$1 out=$2
+    awk '
+      /^-----BEGIN PGP SIGNED MESSAGE-----$/ {begin=1; header=1; next}
+      begin && header && /^$/ {header=0; body=1; next}
+      /^-----BEGIN PGP SIGNATURE-----$/ {body=0; signature=1; exit}
+      body {sub(/^- /, ""); print}
+      END {if(!begin || !signature) exit 1}
+    ' "$signed" > "$out"
+    [[ -s $out ]]
+}
+
+# Find the expected digest for a release file.
+release_digest() {
+    # Only SHA256 entries count; reject duplicate paths and malformed entries.
+    awk -v path="$2" '
+      /^SHA256:$/ {active=1; next}
+      /^[^ \t]/ {active=0}
+      active && $3 == path {count++; hash=$1; size=$2; fields=NF}
+      END {if(count != 1 || fields != 3 || length(hash) != 64 || hash ~ /[^0-9a-fA-F]/ || size !~ /^[0-9]+$/) exit 1; print tolower(hash),size}
+    ' "$1"
+}
+
+# Verify a downloaded file against its SHA-256 digest.
+check_digest() {
+    local file=$1 hash=$2 size=${3:-}
+    [[ $hash =~ ^[0-9a-fA-F]{64}$ ]] || return 1
+    [[ -z $size || $(stat -c %s "$file") == "$size" ]] || return 1
+    [[ $(sha256sum "$file" | cut -d' ' -f1) == "${hash,,}" ]]
+}
+
+# Authenticate metadata with the selected verification method.
+authenticate() {
+    local url=$1 file=$2 allow_https_missing_key=${3:-0} rest base suite path digest hash size
+    : > "$WORK/gpg-error"
+    if [[ $url == */dists/* ]]; then
+        base=${url%%/dists/*}; rest=${url#*/dists/}; suite=${rest%%/*}; path=${rest#*/}
+        release_file "$base" "$suite" "$WORK/auth-release" "$allow_https_missing_key" || return 1
+        digest=$(release_digest "$WORK/auth-release" "$path") || return 1
+        read -r hash size <<< "$digest"
+        check_digest "$file" "$hash" "$size"
+    else
+        fetch "$url.sign" "$WORK/detached.sig" 1048576 || fetch "$url.gpg" "$WORK/detached.sig" 1048576 || return 1
+        keyring_args
+        gpgv "${KeyringArgs[@]}" "$WORK/detached.sig" "$file" 2>"$WORK/gpg-error"
+    fi
+}
+
+# Recognize official Debian endpoints for HTTPS fallback.
+official_debian_mirror() {
+    case $1 in
+        https://deb.debian.org/debian/*|https://cdn-aws.deb.debian.org/debian/*|https://ftp.debian.org/debian/*|https://archive.debian.org/debian/*) return 0;;
+        *) return 1;;
+    esac
+}
+
+# Identify verification failures caused by missing archive keys.
+missing_archive_key() {
+    [[ -s $WORK/gpg-error ]] || return 1
+    grep -Eiq 'NO_PUBKEY|no public key|public key not found' "$WORK/gpg-error"
+}
+
+# Initialize Debian mirror defaults.
+mirrors() {
+    Mirrors=()
+    [[ -z $Mirror ]] || Mirrors+=("${Mirror%/}")
+    Mirrors+=(https://deb.debian.org/debian https://cdn-aws.deb.debian.org/debian https://ftp.debian.org/debian https://archive.debian.org/debian)
+}
+
+# Resolve release aliases and validate the Debian release.
+resolve_suite() {
+    local base code version input=${Suite,,}
+    if [[ -z $input || $input == stable ]]; then
+        if (( DryRun )); then input=13
+        else
+            for base in "${Mirrors[@]}"; do
+                if release_file "$base" stable "$WORK/stable-release" 1; then
+                    code=$(sed -n 's/^Codename: *//p' "$WORK/stable-release")
+                    version=$(sed -n 's/^Version: *//p' "$WORK/stable-release"); version=${version%%.*}
+                    [[ $code =~ ^[a-z]{3,20}$ && $version =~ ^[0-9]{1,3}$ ]] || continue
+                    case $code in stable|testing|unstable|sid|bullseye) continue;; esac
+                    (( 10#$version >= 12 )) || continue
+                    Suite=$code; ReleaseNumber=$((10#$version))
+                    return 0
+                fi
+            done
+            die 'Cannot authenticate and resolve stable metadata; specify --version 12 or 13, or update the keyring'
+        fi
+    fi
+    case $input in
+        12|bookworm) Suite=bookworm; ReleaseNumber=12;;
+        13|trixie) Suite=trixie; ReleaseNumber=13;;
+        *) die "Unsupported Debian release: $input (use 12, 13 or stable)";;
+    esac
+}
+
+# Download and verify a matching installer kernel and initrd.
+installer_download_set() {
+    local directory=$1
+    shift
+    local base parent url prefix name entry hash index complete found=0 authenticated
+    local names=("$@") urls=() hashes=()
+    mkdir -p -- "$directory"
+    for base in "${DownloadBases[@]}"; do
+        urls=(); prefix=; authenticated=0
+        if [[ $base == */netboot/* ]]; then
+            parent=${base%%/netboot/*}; prefix=${base#"$parent"/}
+            urls+=("$parent/SHA256SUMS")
+        else
+            urls+=("$base/SHA256SUMS")
+        fi
+        hashes=()
+        for url in "${urls[@]}"; do
+            fetch "$url" "$WORK/SHA256SUMS" 1048576 || continue
+            if authenticate "$url" "$WORK/SHA256SUMS"; then
+                authenticated=1
+            elif official_debian_mirror "$base" && missing_archive_key; then
+                message "Archive signing key is unavailable; using HTTPS SHA-256 manifest from $url"
+            else
+                continue
+            fi
+            hashes=()
+            for name in "${names[@]}"; do
+                entry=$name
+                [[ $url == "$base/SHA256SUMS" ]] || entry=$prefix/$name
+                hash=$(awk -v want="$entry" '{p=$2; sub(/^\*/,"",p); sub(/^\.\//,"",p); if(p==want) {n++; h=$1}} END {if(n==1 && length(h)==64 && h !~ /[^a-fA-F0-9]/) print tolower(h)}' "$WORK/SHA256SUMS")
+                [[ -n $hash ]] || break
+                hashes+=("$hash")
+            done
+            (( ${#hashes[@]} != ${#names[@]} )) || break
+        done
+        if (( ${#hashes[@]} != ${#names[@]} )); then
+            message "No complete SHA-256 set at $base; trying next mirror"; continue
+        fi
+        (( authenticated )) || message 'Warning: installer manifest was not GPG-authenticated; HTTPS and per-file SHA-256 checks passed.'
+        # Read one manifest before downloading; retry the whole set on a new mirror.
+        complete=1
+        for index in "${!names[@]}"; do
+            name=${names[index]}
+            if ! fetch "$base/$name" "$directory/$name.part" 536870912; then complete=0; break; fi
+            check_digest "$directory/$name.part" "${hashes[index]}" || die "SHA-256 mismatch: $name"
+        done
+        (( complete )) || continue
+        for name in "${names[@]}"; do mv -f -- "$directory/$name.part" "$directory/$name"; done
+        DownloadMirror=$base; found=1; break
+    done
+    (( found )) || die "No usable mirror for ${names[*]}"
+}
+
+# Try the supported installer download locations.
+installer_download() {
+    local name=$1 output=$2
+    installer_download_set "$WORK/download" "$name"
+    mv -f -- "$WORK/download/$name" "$output"
+}
+
+# Add installer packages and their dependencies to the payload.
+inject_udebs() {
+    local base path="main/debian-installer/binary-$Arch/Packages.gz" index_ok=0
+    for base in "$SelectedMirror" https://deb.debian.org/debian; do
+        fetch "$base/dists/$Suite/$path" "$WORK/Packages.gz" || continue
+        authenticate "$base/dists/$Suite/$path" "$WORK/Packages.gz" 1 || continue
+        gzip -dc "$WORK/Packages.gz" > "$WORK/Packages" || continue
+        index_ok=1; break
+    done
+    (( index_ok )) || die 'Cannot authenticate the installer package index'
+    # Produce a dependency closure, selecting the first available alternative.
+    awk '
+      BEGIN {RS=""; FS="\n"}
+      {name=""; file=""; hash=""; deps=""; field=""
+       for(i=1;i<=NF;i++) {
+         line=$i
+         if(line ~ /^[ \t]/) {if(field=="Depends") deps=deps " " line; continue}
+         split(line,x,": "); field=x[1]; sub(/^[^:]+: */,"",line)
+         if(field=="Package") name=line
+         if(field=="Filename") file=line
+         if(field=="SHA256") hash=line
+         if(field=="Depends") deps=line
+       }
+       if(name!="" && file!="") {files[name]=file; hashes[name]=hash; depends[name]=deps}}
+      END {
+       queue[1]="openssh-server-udeb"; queue[2]="screen-udeb"; end=2
+       for(q=1;q<=end;q++) {
+         p=queue[q]; if(seen[p]++) continue
+         if(!(p in files)) {if(q<=2) exit 1; continue}
+         print p "\t" files[p] "\t" hashes[p]
+         n=split(depends[p],groups,",")
+         for(i=1;i<=n;i++) {m=split(groups[i],alts,"|")
+           for(j=1;j<=m;j++) {a=alts[j]; sub(/^[ \t]+/,"",a); sub(/[ (:].*$/,"",a)
+             if(a in files) {queue[++end]=a; break}}}
+       }
+      }' "$WORK/Packages" > "$WORK/closure" || die 'Installer SSH packages unavailable'
+    local package filename hash entry target
+    mkdir -p "$WORK/udeb"
+    while IFS=$'\t' read -r package filename hash; do
+        [[ $filename == pool/* && $filename != *..* ]] || die 'Invalid installer package path'
+        [[ $hash =~ ^[0-9a-fA-F]{64}$ ]] || die "Missing or invalid package checksum: $package"
+        fetch "$base/$filename" "$WORK/package.udeb" || die "Cannot download $package"
+        check_digest "$WORK/package.udeb" "$hash" || die "Package checksum mismatch: $package"
+        # Extract in isolation, then merge only names absent from the original initrd.
+        rm -rf -- "$WORK/udeb"; mkdir "$WORK/udeb"
+        dpkg-deb -x "$WORK/package.udeb" "$WORK/udeb"
+        while IFS= read -r -d '' entry; do
+            target=$InitrdRoot/${entry#"$WORK/udeb/"}
+            [[ ! -e $target && ! -L $target ]] || continue
+            # Follow merged-/usr links only when they stay inside the unpacked initrd.
+            target=$(realpath -m -- "$target")
+            [[ $target == "$InitrdRoot/"* ]] || die "Symlink escapes installer payload: $target"
+            if [[ -d $entry && ! -L $entry ]]; then mkdir -p -- "$target"; chmod --reference="$entry" "$target"
+            else mkdir -p -- "${target%/*}"; cp -a -- "$entry" "$target"; fi
+        done < <(find "$WORK/udeb" -mindepth 1 -print0 | sort -z)
+    done < "$WORK/closure"
+}
+
+# --- Host checks and detection ---
+
+# Reject unsupported hosts before changing installation state.
+environment_check() {
+    (( EUID == 0 )) || die 'Root privileges required'
+    [[ $(uname -s) == Linux ]] || die 'Preparation requires Linux'
+    [[ -f /etc/debian_version ]] || die 'Preparation requires Debian'
+    [[ -f /etc/grub.d/40_custom ]] || die 'GRUB2 /etc/grub.d/40_custom not found'
+    local virt=none code=0 secure mem
+    if command -v systemd-detect-virt >/dev/null 2>&1; then virt=$(systemd-detect-virt) || code=$?; fi
+    if (( Firmware )); then
+        need systemd-detect-virt
+        [[ $virt == none && $code == 1 ]] || die '--firmware requires confirmed physical hardware'
+    fi
+    [[ ! -e /.dockerenv && ! -e /run/.containerenv ]] || die 'Cannot prepare a container'
+    case $virt in docker|lxc*|podman|systemd-nspawn|openvz) die 'Cannot prepare a container';; esac
+    ! grep -qi microsoft /proc/version || die 'WSL preparation is unsupported'
+    for secure in /sys/firmware/efi/efivars/SecureBoot-*; do
+        [[ -f $secure ]] || continue
+        [[ $(od -An -tu1 -j4 -N1 "$secure" | tr -d ' ') != 1 ]] || die 'Disable Secure Boot before preparing'
+    done
+    mem=$(awk '/^MemTotal:/ {print int($2/1024)}' /proc/meminfo)
+    (( mem >= 384 )) || die 'At least 384 MB RAM required'
+}
+
+# Verify the tools required for installation preparation.
+dependencies_check() {
+    local tool
+    for tool in curl gzip cpio dpkg-deb ip lsblk findmnt blkid sha256sum openssl awk sed find sort stat flock grub-mkrelpath grub-probe grub-reboot update-grub; do need "$tool"; done
+    need gpgv; [[ -r ${Keyring:-/usr/share/keyrings/debian-archive-keyring.gpg} ]] || die 'Trusted Debian keyring missing'
+    [[ -z $AuthorizedKeysURL ]] || need ssh-keygen
+    if (( Firmware )) && [[ -z $Keyring ]]; then [[ -r /usr/share/keyrings/debian-role-keys.gpg ]] || die 'Firmware verification needs debian-keyring'; fi
+}
+
+# Completion output goes straight to the terminal, never through the log writer.
+
+# Install missing tools after host compatibility checks.
+bootstrap_dependencies() {
+    (( HostDependenciesReady )) && return 0
+    (( EUID == 0 )) || die 'Root privileges required to install reos dependencies'
+    [[ $(uname -s) == Linux && -r /etc/os-release ]] || die 'Automatic dependency setup requires Debian Linux'
+    . /etc/os-release
+    [[ ${ID:-} == debian ]] || die "Automatic dependency setup supports Debian only (detected: ${ID:-unknown})"
+    need apt-get
+    message 'Updating Debian package indexes and installing reos dependencies ...'
+    apt-get update
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        bash ca-certificates coreutils cpio curl debian-archive-keyring debian-keyring \
+        dpkg findutils gawk gpgv grep grub-common grub2-common gzip iproute2 openssh-client openssl sed util-linux
+    HostDependenciesReady=1
+}
+
+# Detect and validate the target architecture.
+detect_arch() {
+    Arch=$(dpkg --print-architecture 2>/dev/null || uname -m)
+    case $Arch in x86_64|amd64) Arch=amd64;; aarch64|arm64) Arch=arm64;; *) die "Unsupported architecture: $Arch";; esac
+    if (( CloudKernel )); then Kernel=linux-image-cloud-$Arch; else Kernel=linux-image-$Arch; fi
+}
+
+# Identify the installation disk and stable disk identifiers.
+detect_disk() {
+    local candidates=() dev type label
+    RootDevice=$(findmnt -nro SOURCE / 2>/dev/null || true); RootDevice=${RootDevice%%\[*}
+    if [[ -z $Disk ]]; then
+        while read -r dev type; do [[ $type != disk ]] || candidates+=("$dev"); done < <(lsblk -sprno NAME,TYPE "$RootDevice" 2>/dev/null | sort -u)
+        if (( ${#candidates[@]} == 1 )); then Disk=${candidates[0]}
+        elif (( DryRun )); then Disk='/dev/sda'; message 'Preview: disk detection unavailable; /dev/sda is an example'
+        else die 'Cannot identify one root disk; specify --disk'; fi
+    fi
+    [[ $Disk =~ ^/dev/[a-zA-Z0-9_./-]+$ ]] || die 'Invalid detected disk'
+    if (( !DryRun )); then
+        [[ -b $Disk ]] || die "Not a block device: $Disk"
+        [[ $(lsblk -dnro TYPE "$Disk") == disk ]] || die '--disk must name a whole physical or virtual disk'
+    fi
+    label=$(lsblk -dnro PTTYPE "$Disk" 2>/dev/null || true)
+    case $label in dos|msdos) DiskLabel=msdos;; gpt|'') DiskLabel=gpt;; *) die "Unsupported partition table: $label";; esac
+    EFI=0
+    if [[ -d /sys/firmware/efi ]]; then EFI=1; fi
+    if (( EFI )) && [[ $DiskLabel != gpt ]]; then
+        (( ${#KeepPaths[@]} == 0 )) || die 'UEFI partition preservation requires GPT'
+        DiskLabel=gpt
+    fi
+    DiskID=$(lsblk -dnro PTUUID "$Disk" 2>/dev/null | tr 'A-F' 'a-f' | tr -d '{} ' || true); DiskID=${DiskID#0x}
+    RootPartUUID=$(lsblk -rno TYPE,PARTUUID "$Disk" 2>/dev/null | awk '$1=="part" && NF==2 {print $2; exit}' || true)
+    [[ -z $DiskID || $DiskID =~ ^[a-f0-9-]+$ ]] || die 'Invalid disk identifier'
+    [[ -z $RootPartUUID || $RootPartUUID =~ ^[a-fA-F0-9-]+$ ]] || die 'Invalid partition identifier'
+    if (( SystemSizeMB && !DryRun )); then
+        local bytes overhead=5
+        (( !EFI )) || overhead=$((ESPSize+4))
+        bytes=$(lsblk -bdnro SIZE "$Disk")
+        (( bytes >= (SystemSizeMB+overhead)*1000000 )) || die '--system-size exceeds disk capacity'
+    fi
+}
+
+# Validate preserved partitions and their mount information.
+preserve_partitions() {
+    (( ${#KeepPaths[@]} > 0 )) || return 0
+    local dev type fs uuid mount num data_index=0 pass path found row
+    local rows=() root_chain
+    root_chain=$(lsblk -sprno NAME "$RootDevice" 2>/dev/null || true)
+    while read -r dev type fs uuid mount; do
+        [[ $type == part ]] || continue
+        # Read columns independently so missing values cannot shift fields.
+        fs=$(lsblk -dnro FSTYPE "$dev"); uuid=$(lsblk -dnro PARTUUID "$dev"); mount=$(lsblk -dnro MOUNTPOINT "$dev")
+        rows+=("$dev|$fs|$uuid|$mount")
+    done < <(lsblk -prno NAME,TYPE "$Disk")
+    for path in "${KeepPaths[@]}"; do
+        found=0
+        for row in "${rows[@]}"; do
+            IFS='|' read -r dev fs uuid mount <<< "$row"
+            [[ $dev == "$path" ]] || continue
+            found=1
+            [[ $dev != "$RootDevice" && -n $fs && $fs != swap ]] || die "Cannot preserve root/swap/unknown filesystem: $dev"
+            ! grep -Fxq "$dev" <<< "$root_chain" || die "Cannot preserve a root filesystem ancestor: $dev"
+            case $mount in /|/boot|/boot/efi|/usr|/var|/etc|/tmp) die "Cannot preserve system mount: $dev ($mount)";; esac
+            num=${dev##*[!0-9]}; [[ $num =~ ^[0-9]+$ ]] || die "Unknown partition number: $dev"
+            [[ $DiskLabel != msdos || $num -le 4 ]] || die 'Cannot preserve logical partitions on an msdos disk'
+            KeepParts+=("$num")
+            case $fs in
+                ext2|ext3|ext4|xfs|btrfs)
+                    [[ $uuid =~ ^[a-fA-F0-9-]+$ ]] || die "Missing PARTUUID: $dev"
+                    ((data_index+=1)); mount=/data; (( data_index == 1 )) || mount=/data$data_index
+                    pass=2; [[ $fs != btrfs ]] || pass=0
+                    KeepFstab+=("$uuid|$mount|$fs|$pass");;
+            esac
+            message "Preserve $dev ($fs)"; break
+        done
+        (( found )) || die "Partition $path does not belong to $Disk"
+    done
+    message 'Preservation uses the largest free region; all unpreserved partitions may be deleted.'
+}
+
+# Extract a named field from a route record.
+route_field() {
+    awk -v name="$1" '{
+        for (i = 1; i < NF; i++) {
+            if ($i == name) {
+                print $(i + 1)
+                exit
+            }
+        }
+    }'
+}
+
+# Read nameservers from the current resolver configuration.
+read_system_dns() {
+    awk '$1=="nameserver" {
+        address=tolower($2)
+        if (address !~ /^127\./ && address != "::1" && address != "100.100.100.100" && address != "fd7a:115c:a1e0::53") printf "%s ", $2
+    }' "${1:-/etc/resolv.conf}" 2>/dev/null || true
+}
+
+# Detect interfaces, addresses, routes, and DNS settings.
+detect_network() {
+    local route4 route6 addr4 addr6 dynamic4=0 dynamic6=0 configured='' detected_gateway dns v6_mode=auto
+    route4=$(ip -4 route show default 2>/dev/null | head -n1 || true)
+    route6=$(ip -6 route show default 2>/dev/null | head -n1 || true)
+    if [[ $Interface == auto ]]; then
+        Interface=$(printf '%s\n%s\n' "$route4" "$route6" | route_field dev)
+        [[ -n $Interface ]] || Interface=$(ip -o link show up 2>/dev/null | awk -F': ' '$2!="lo" {sub(/@.*/,"",$2); print $2; exit}' || true)
+    fi
+    if [[ -z $Interface ]]; then
+        (( DryRun )) || die 'Cannot detect network interface; specify --interface'
+        Interface=eth0; message 'Preview: network detection unavailable; eth0 is an example'
+    fi
+    [[ $Interface =~ ^[a-zA-Z0-9_.:-]{1,15}$ ]] || die 'Invalid detected interface name'
+    if [[ $(printf '%s\n' "$route4" | route_field dev) != "$Interface" ]]; then
+        route4=$(ip -4 route show default dev "$Interface" 2>/dev/null | head -n1 || true)
+    fi
+    addr4=$(ip -o -4 addr show dev "$Interface" scope global 2>/dev/null | head -n1 || true)
+    local v6_interface
+    v6_interface=$(printf '%s\n' "$route6" | route_field dev)
+    v6_interface=${v6_interface:-$Interface}
+    [[ -z $IPv6 ]] || v6_interface=$Interface
+    [[ $v6_interface =~ ^[a-zA-Z0-9_.:-]{1,15}$ ]] || die 'Invalid detected IPv6 interface'
+    addr6=$(ip -o -6 addr show dev "$v6_interface" scope global 2>/dev/null | awk '!/ temporary / && !/ tentative / && !/ deprecated / {print; exit}' || true)
+    [[ $addr4 != *' dynamic '* && $route4 != *' proto dhcp '* ]] || dynamic4=1
+    [[ $addr6 != *' dynamic '* && $addr6 != *' mngtmpaddr '* && $route6 != *' proto ra '* ]] || dynamic6=1
+    # ifupdown can retain a DHCP lease without the kernel dynamic flag.
+    if command -v ifquery >/dev/null 2>&1; then configured=$(ifquery "$Interface" 2>/dev/null || true); fi
+    [[ $configured != *'inet dhcp'* ]] || dynamic4=1
+    if [[ $configured == *'inet6 dhcp'* ]] && (( ReleaseNumber < 13 )); then v6_mode=dhcp; fi
+    detected_gateway=
+    if [[ $(printf '%s\n' "$route4" | route_field dev) == "$Interface" ]]; then
+        detected_gateway=$(printf '%s\n' "$route4" | route_field via)
+    fi
+    if [[ -n $IP ]]; then
+        Static=1; [[ -n $Netmask ]] || Netmask=255.255.255.0; IPPrefix=$(mask_prefix "$Netmask")
+    elif [[ -n $addr4 ]]; then
+        IP=$(awk '{print $4}' <<< "$addr4"); IPPrefix=${IP#*/}; IP=${IP%/*}
+        (( dynamic4 )) || Static=1
+        Netmask=$(prefix_mask "$IPPrefix")
+    fi
+    [[ -n $Gateway ]] || Gateway=$detected_gateway
+    [[ -n $IP ]] || Static=0
+    if [[ -n $IPv6 ]]; then
+        InstallerV6Address=${IPv6%/*}; InstallerV6Prefix=64
+        [[ $IPv6 != */* ]] || InstallerV6Prefix=$((10#${IPv6##*/}))
+        InstallerV6Interface=$Interface
+    elif [[ -n $addr6 && $dynamic6 == 0 ]]; then
+        IPv6=$(awk '{print $4}' <<< "$addr6"); InstallerV6Address=${IPv6%/*}; InstallerV6Prefix=${IPv6#*/}; InstallerV6Interface=$v6_interface
+    fi
+    InstallerV6Gateway=${IPv6Gateway:-$(printf '%s\n' "$route6" | route_field via)}
+    InstallerV6Gateway=${InstallerV6Gateway%%%*}
+    if (( !DNSExplicit )); then
+        DNS=$(read_system_dns /etc/resolv.conf)
+        if [[ -z $DNS ]]; then
+            DNS='1.1.1.1 8.8.8.8'
+        fi
+    fi
+    DNS="${DNS}${IPv6DNS:+ $IPv6DNS}"
+    if [[ -z $IP && -n $IPv6 && $DNSExplicit == 0 && -z $IPv6DNS ]]; then DNS='2606:4700:4700::1111 2001:4860:4860::8888'; fi
+    for dns in $DNS; do ipv4_number "$dns" >/dev/null || valid_ipv6 "$dns" || die "Invalid detected DNS: $dns"; done
+    if (( Static )); then
+        ipv4_number "$IP" >/dev/null || die 'Invalid detected IPv4'
+        if [[ -n $Gateway ]]; then
+            local ipnum gatewaynum mask
+            ipnum=$(ipv4_number "$IP"); gatewaynum=$(ipv4_number "$Gateway") || die 'Invalid detected gateway'; mask=$(ipv4_number "$Netmask")
+            (( (ipnum & mask) == (gatewaynum & mask) )) || InstallerOnlink=1
+        fi
+    fi
+    [[ -n $IP || -z $InstallerV6Address ]] || InstallerOnlink=1
+    if [[ -n $InstallerV6Address ]]; then
+        valid_ipv6 "$InstallerV6Address" || die 'Invalid detected IPv6'
+        [[ -z $InstallerV6Gateway ]] || valid_ipv6 "$InstallerV6Gateway" || die 'Invalid detected IPv6 gateway'
+    fi
+    Hostname=$(printf '%s' "${Hostname:-$(hostname)}" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9-]/-/g;s/^-*//;s/-*$//' | cut -c1-63)
+    Hostname=${Hostname:-localhost}
+    Interfaces=$(render_interfaces)$'\n'
+    ResolvConf=$(for dns in $DNS; do printf 'nameserver %s\n' "$dns"; done)$'\n'
+}
+
+# Render target network settings from installation state.
+render_interfaces() {
+    printf 'source /etc/network/interfaces.d/*\nauto lo\niface lo inet loopback\n\n'
+    local mac='' v6_iface=${InstallerV6Interface:-${v6_interface:-$Interface}}
+    [[ ! -r /sys/class/net/$Interface/address ]] || mac=$(cat "/sys/class/net/$Interface/address")
+    [[ -z $mac ]] || printf '# mac %s\n' "$mac"
+    printf 'auto %s\n' "$Interface"
+    if [[ -n $IP ]]; then
+        if (( Static )); then
+            printf 'iface %s inet static\n    address %s/%s\n' "$Interface" "$IP" "$IPPrefix"
+            if [[ -n $Gateway ]]; then
+                if (( InstallerOnlink )); then
+                    printf '    post-up ip -4 route replace %s/32 dev %s\n    post-up ip -4 route replace default via %s dev %s onlink\n' "$Gateway" "$Interface" "$Gateway" "$Interface"
+                else printf '    gateway %s\n' "$Gateway"; fi
+            fi
+        else printf 'iface %s inet dhcp\n' "$Interface"; fi
+    fi
+    [[ -z $DNS || -z $IP ]] || printf '    dns-nameservers %s\n' "$DNS"
+    if [[ $v6_iface != "$Interface" && ( -n $InstallerV6Address || -n ${addr6:-} ) ]]; then
+        mac=
+        [[ ! -r /sys/class/net/$v6_iface/address ]] || mac=$(cat "/sys/class/net/$v6_iface/address")
+        [[ -z $mac ]] || printf '\n# mac %s\n' "$mac"
+        printf 'auto %s\n' "$v6_iface"
+    fi
+    if [[ -n $InstallerV6Address ]]; then
+        printf '\niface %s inet6 static\n    address %s/%s\n    pre-up sysctl -w net.ipv6.conf.%s.accept_ra=0\n    pre-up sysctl -w net.ipv6.conf.%s.autoconf=0\n' "$v6_iface" "$InstallerV6Address" "$InstallerV6Prefix" "$v6_iface" "$v6_iface"
+        if [[ -n $InstallerV6Gateway ]]; then
+            printf '    post-up ip -6 route replace %s/128 dev %s\n    post-up ip -6 route replace default via %s dev %s onlink\n' "$InstallerV6Gateway" "$v6_iface" "$InstallerV6Gateway" "$v6_iface"
+        fi
+    elif [[ -n ${addr6:-} ]]; then
+        printf '\niface %s inet6 %s\n    accept_ra 2\n' "$v6_iface" "${v6_mode:-auto}"
+    fi
+    if [[ -n $InstallerV6Address || -n ${addr6:-} ]]; then [[ -z $DNS ]] || printf '    dns-nameservers %s\n' "$DNS"; fi
+}
+
+# --- Installer payload ---
+
+# Prepare rendering values and encoded installation data.
+configure_payload() {
+    local base=${SelectedMirror:-${Mirror:-https://deb.debian.org/debian}} rest
+    AptProxy=$Proxy
+    # APT only supports SOCKS with remote name resolution.
+    [[ $AptProxy != socks5://* ]] || AptProxy=socks5h://${AptProxy#socks5://}
+    MirrorProtocol=${base%%://*}; rest=${base#*://}; MirrorHost=${rest%%/*}
+    MirrorDir=/${rest#*/}; [[ $rest == */* ]] || MirrorDir=/debian
+    # Debian security archives have an independent layout from package mirrors.
+    SecurityRepo=https://deb.debian.org/debian-security
+    SecuritySuite=$Suite-security
+    Install="$Install ifupdown"
+    [[ $Username == root ]] || Install+=' sudo'
+    (( !Unattended )) || Install+=' unattended-upgrades'
+    Home=/root; [[ $Username == root ]] || Home=/home/$Username
+    local mem
+    mem=$(awk '/^MemTotal:/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || true)
+    if [[ -n $mem ]] && (( mem > 0 && mem < 1024 )); then Swap=1; fi
+    [[ -n $SwapSize ]] || { SwapSize=1G; SwapMB=1024; }
+}
+
+# Write embedded installer assets into the staging directory.
+write_payload() {
+    local dir=$1
+    mkdir -p "$dir/reos-assets" "$dir/configs"
+    # The archive includes '.', which becomes / in the installer.
+    # Keep it traversable for the configured non-root SSH account.
+    chmod 755 "$dir"
+    local assets=$dir/reos-assets
+    render_preseed > "$dir/preseed.cfg"
+    render_installer_finish_script > "$assets/late.sh"
+    render_firstboot_script > "$assets/firstboot.sh"
+    render_interface_script > "$assets/fix-eth-name.sh"
+    render_interface_service > "$assets/fix-eth-name.service"
+    render_installer_early_script > "$assets/early.sh"
+    render_disk_setup_script > "$assets/partman-early.sh"
+    if (( InstallerOnlink )); then
+        mkdir -p "$dir/var/lib/dpkg/info"
+        render_installer_network_script > "$dir/var/lib/dpkg/info/netcfg.postinst"
+        chmod 755 "$dir/var/lib/dpkg/info/netcfg.postinst"
+    fi
+    (( !SystemSizeMB )) || : > "$assets/system-size"
+    if [[ -n $SecurityRepo ]]; then render_installer_apt_script > "$assets/post-base-installer.sh"; fi
+    render_cleanup_script > "$assets/cleanup.sh"
+    if (( InstallerSSH )); then
+        render_installer_ssh_script > "$assets/installer-ssh.sh"
+        printf '%s\n' "$PasswordHash" > "$dir/configs/reos-installer-pass"
+        [[ -z $AuthorizedKeys ]] || printf '%s\n' "$AuthorizedKeys" > "$dir/configs/reos-installer-keys"
+    fi
+    if (( Optimize )); then
+        mkdir -p "$assets/optimize"
+        render_sysctl_script > "$assets/optimize/10-sysctl.sh"
+        render_limits_script > "$assets/optimize/20-limits.sh"
+        render_journald_script > "$assets/optimize/30-journald.sh"
+        render_logrotate_script > "$assets/optimize/40-logrotate.sh"
+    fi
+    find "$assets" -name '*.sh' -exec chmod 755 {} +
+    chmod 644 "$assets/fix-eth-name.service" "$dir/preseed.cfg"
+}
+
+# --- Status and connection information ---
+
+# Display the selected installation settings.
+summary() {
+    message "reos $PROGRAM_VERSION — Debian $Suite ($Arch)"
+    message "Disk: $Disk; label: $DiskLabel; filesystem: ext4; EFI: $EFI"
+    message "Network: $Interface; IPv4: ${IP:-none}; static: $Static; IPv6: ${IPv6:-auto/none}"
+    message "Hostname: $Hostname; timezone: $Timezone; kernel: $Kernel"
+    message "Login: $Username; SSH port: $SSHPort; installer SSH: $InstallerSSH"
+    [[ -z $SystemSize ]] || message "Root size cap: $SystemSize"
+    if (( ${#KeepParts[@]} )); then message "Preserved partitions: ${KeepParts[*]}"; fi
+}
+
+# Print one aligned completion banner row.
+banner_row() {
+    printf '  %s%-12s%s %s\n' "$BannerDim" "$1" "$BannerReset" "$2"
+}
+
+# Show connection details and the staged installation state.
+completion_banner() {
+    local BannerAccent='' BannerSuccess='' BannerDim='' BannerReset='' BannerWarn=''
+    if [[ -t 1 && ${TERM:-dumb} != dumb && ! ${NO_COLOR+x} ]]; then
+        BannerAccent=$'\033[1;36m'; BannerSuccess=$'\033[1;32m'
+        BannerDim=$'\033[2m'; BannerReset=$'\033[0m'; BannerWarn=$'\033[1;33m'
+    fi
+    local boot=BIOS target='' server='' root_size='available space'
+    local network_sysfs=${NetworkSysfs:-/sys/class/net} mac4='' mac6='' iface6=${InstallerV6Interface:-$Interface}
+    [[ ! -r $network_sysfs/$Interface/address ]] || mac4=$(<"$network_sysfs/$Interface/address")
+    [[ ! -r $network_sysfs/$iface6/address ]] || mac6=$(<"$network_sysfs/$iface6/address")
+    (( !EFI )) || boot=UEFI
+    case $Suite in bookworm) target='Debian 12 (bookworm)';; trixie) target='Debian 13 (trixie)';; *) target="Debian $ReleaseNumber ($Suite)";; esac
+    [[ -z $SystemSize ]] || root_size=$SystemSize
+    printf '\n  %sreos%s  %sv%s%s\n' "$BannerAccent" "$BannerReset" "$BannerDim" "$PROGRAM_VERSION" "$BannerReset"
+    printf '  %s------------------------------------------------------------%s\n' "$BannerDim" "$BannerReset"
+    printf '  %sREADY TO REINSTALL%s\n' "$BannerSuccess" "$BannerReset"
+    printf '  Preparation complete. Debian installation starts on reboot.\n\n'
+    banner_row System "$target / $Arch"
+    banner_row Disk "$Disk / ext4 / $boot"
+    banner_row 'Root size' "$root_size"
+    banner_row Hostname "$Hostname"
+    banner_row Timezone "$Timezone"
+    if (( ${#KeepPaths[@]} )); then banner_row Preserve "${KeepPaths[*]}"; fi
+    printf '\n  %sACCESS%s\n' "$BannerAccent" "$BannerReset"
+    banner_row User "$Username"
+    banner_row 'SSH port' "$SSHPort"
+    if [[ -n $AuthorizedKeys ]]; then
+        banner_row Auth 'SSH public key (SSH password login disabled)'
+    else
+        banner_row Password "$Password"
+        printf '  %sSave this password now; it is not written to the log.%s\n' "$BannerWarn" "$BannerReset"
+    fi
+    if [[ -n $IP ]]; then
+        banner_row IPv4 "$IP"
+        [[ -z $Gateway ]] || banner_row 'IPv4 gateway' "$Gateway"
+        [[ -z $mac4 ]] || banner_row 'IPv4 MAC' "$mac4 ($Interface)"
+        server=$IP
+    fi
+    if [[ -n $IPv6 ]]; then
+        banner_row IPv6 "${IPv6%/*}"
+        [[ -z $InstallerV6Gateway ]] || banner_row 'IPv6 gateway' "$InstallerV6Gateway"
+        if [[ -n $mac6 ]]; then banner_row 'IPv6 MAC' "$mac6 ($iface6)"; fi
+        [[ -n $server ]] || server=${IPv6%/*}
+    fi
+    if [[ -n $server ]]; then
+        banner_row Connect "ssh -p $SSHPort $Username@$server"
+        printf '  %sUses the configured address; keep any NAT/forwarding in mind.%s\n' "$BannerDim" "$BannerReset"
+    else banner_row Connect "ssh -p $SSHPort $Username@SERVER_IP"; fi
+    if (( InstallerSSH )); then
+        banner_row Installer 'SSH enabled; same account and port'
+        banner_row Progress 'tail -fn+1 /var/log/syslog (in installer SSH)'
+        [[ $Username == root ]] || banner_row Admin 'screen -x root/reos-admin (privileged installer shell)'
+    else banner_row Installer 'SSH disabled; use the server console'; fi
+    printf '\n  %sNEXT%s\n' "$BannerAccent" "$BannerReset"
+    if (( RebootNow )); then banner_row Action 'Rebooting automatically (--reboot-now)'
+    else banner_row Start 'reboot'; banner_row Cancel 'reos reset (before reboot)'; fi
+    printf '\n  %sThe next boot erases the current system on %s.%s\n' "$BannerWarn" "$Disk" "$BannerReset"
+    printf '  %s------------------------------------------------------------%s\n\n' "$BannerDim" "$BannerReset"
+}
+
+# Report staged files and boot state.
+status() {
+    printf 'reos %s\n' "$PROGRAM_VERSION"
+    local path env
+    for path in /boot/reos/linux /boot/reos/initrd.gz /boot/reos/firmware.cpio.gz; do
+        [[ ! -f $path ]] || printf 'Installer: %s (%s bytes)\n' "$path" "$(stat -c %s "$path")"
+    done
+    if grep -q '^### BEGIN reos ###$' /etc/grub.d/40_custom 2>/dev/null; then printf 'GRUB entry: installed\n'; else printf 'GRUB entry: not installed\n'; fi
+    for env in /boot/grub/grubenv /boot/grub2/grubenv; do [[ ! -f $env ]] || grub-editenv "$env" list 2>/dev/null || true; done
+    for path in /var/lib/reos/firstboot-status /var/lib/reos/cleanup-status; do [[ ! -f $path ]] || { printf '%s: ' "$path"; cat "$path"; }; done
+}
+
+# Display available installation logs.
+logs() {
+    local kind=${1:-reos} path paths=()
+    case $kind in
+        reos) paths=(/var/log/reos.log);;
+        firstboot) paths=(/var/log/reos-firstboot.log);;
+        cleanup) paths=(/var/log/reos-cleanup.log);;
+        all) paths=(/var/log/reos.log /var/log/reos-firstboot.log /var/log/reos-cleanup.log);;
+        *) die 'Unknown log type (reos/firstboot/cleanup/all)';;
+    esac
+    for path in "${paths[@]}"; do [[ ! -f $path ]] || { printf '==> %s <==\n' "$path"; tail -n80 "$path"; }; done
+}
+
+# --- Installation lifecycle ---
+
+# Resolve and display settings without scheduling installation.
+preview() {
+    resolve_suite
+    detect_arch
+    detect_disk
+    detect_network
+    preserve_partitions
+    configure_payload
+    summary
+    printf '\n# Target /etc/network/interfaces\n%s\n' "$Interfaces"
+    printf '# Preseed preview (password hash omitted)\n'
+    PasswordHash='!'
+    render_preseed
+    message 'Preview only: no downloads, dependency installation, or boot changes.'
+}
+
+# Remove the managed ReOS block from custom GRUB configuration.
+strip_grub() {
+    sed '/^### BEGIN reos ###$/,/^### END reos ###$/d' "$1"
+}
+COMMIT_STARTED=0
+COMMITTED=0
+BOOT_BACKUP=
+BOOT_MOVED=0
+
+# Clean up incomplete preparation changes after failure.
+commit_cleanup() {
+    local code=$?
+    if (( COMMIT_STARTED && !COMMITTED )); then
+        printf 'reos: restoring previous boot configuration after preparation failure\n' >&2
+        cp -p -- "$WORK/40_custom.backup" /etc/grub.d/40_custom || true
+        if [[ -e $WORK/default.backup ]]; then cp -p -- "$WORK/default.backup" /etc/default/grub.d/zz-reos.cfg || true
+        else rm -f /etc/default/grub.d/zz-reos.cfg; fi
+        if (( BOOT_MOVED )); then
+            rm -rf /boot/reos
+            mv -- "$BOOT_BACKUP" /boot/reos || true
+        elif [[ -f $WORK/no-previous-boot ]]; then rm -rf /boot/reos; fi
+        local env
+        for env in grub grub2; do
+            [[ ! -f $WORK/$env.grubenv ]] || cp -p -- "$WORK/$env.grubenv" "/boot/$env/grubenv" || true
+        done
+        update-grub >/dev/null 2>&1 || true
+    fi
+    cleanup
+    return "$code"
+}
+
+# Install the GRUB entry and schedule one installer boot.
+commit_boot() {
+    local uuid boot_path linux_path initrd_path firmware_path='' env args keep
+    uuid=$(grub-probe --target=fs_uuid /boot)
+    [[ $uuid =~ ^[a-zA-Z0-9-]+$ ]] || die 'Cannot identify /boot filesystem for GRUB'
+    # Probe the existing directory; installer files do not exist on the first run.
+    boot_path=$(grub-mkrelpath /boot)
+    linux_path=${boot_path%/}/reos/linux
+    initrd_path=${boot_path%/}/reos/initrd.gz
+    (( !Firmware )) || firmware_path=${boot_path%/}/reos/firmware.cpio.gz
+    [[ $linux_path =~ ^/[a-zA-Z0-9/._-]+$ && $initrd_path =~ ^/[a-zA-Z0-9/._-]+$ ]] || die 'Invalid GRUB file paths'
+    args="auto=true priority=critical preseed/file=/preseed.cfg reos_disk=$Disk"
+    [[ -z $DiskID ]] || args+=" reos_disk_id=$DiskID"
+    [[ -z $RootPartUUID ]] || args+=" reos_root_partuuid=$RootPartUUID"
+    if (( ${#KeepParts[@]} )); then keep=$(IFS=,; printf '%s' "${KeepParts[*]}"); args+=" reos_keep=$keep"; fi
+    cp -p /etc/grub.d/40_custom "$WORK/40_custom.backup"
+    [[ ! -e /etc/default/grub.d/zz-reos.cfg ]] || cp -p /etc/default/grub.d/zz-reos.cfg "$WORK/default.backup"
+    for env in grub grub2; do [[ ! -f /boot/$env/grubenv ]] || cp -p "/boot/$env/grubenv" "$WORK/$env.grubenv"; done
+    strip_grub /etc/grub.d/40_custom > "$WORK/40_custom.new"
+    cat >> "$WORK/40_custom.new" <<GRUB
+### BEGIN reos ###
+menuentry 'Debian Installer (reos)' --id reos {
+    insmod part_msdos
+    insmod part_gpt
+    insmod ext2
+    insmod xfs
+    insmod btrfs
+    search --no-floppy --fs-uuid --set=root $uuid
+    linux $linux_path $args
+    initrd $initrd_path $firmware_path
+}
+### END reos ###
+GRUB
+    trap commit_cleanup EXIT
+    COMMIT_STARTED=1
+    if [[ -e /boot/reos ]]; then
+        BOOT_BACKUP=$(mktemp -d /boot/.reos-backup.XXXXXXXX)
+        rmdir "$BOOT_BACKUP"
+        mv /boot/reos "$BOOT_BACKUP"
+        BOOT_MOVED=1
+    else : > "$WORK/no-previous-boot"; fi
+    mkdir -m700 /boot/reos
+    install -m600 "$WORK/linux" /boot/reos/linux
+    install -m600 "$WORK/final-initrd.gz" /boot/reos/initrd.gz
+    (( !Firmware )) || install -m600 "$WORK/firmware.cpio.gz" /boot/reos/firmware.cpio.gz
+    mkdir -p /etc/default/grub.d
+    printf '# Added by reos\nGRUB_DEFAULT=saved\nGRUB_TIMEOUT=5\nGRUB_TIMEOUT_STYLE=menu\n' > /etc/default/grub.d/zz-reos.cfg
+    chmod 644 /etc/default/grub.d/zz-reos.cfg
+    install -m755 "$WORK/40_custom.new" /etc/grub.d/40_custom
+    update-grub
+    grub-reboot reos
+    COMMITTED=1
+    [[ -z $BOOT_BACKUP ]] || rm -rf -- "$BOOT_BACKUP"
+}
+
+# Validate the host, stage installation files, and configure boot.
+prepare() {
+    environment_check
+    bootstrap_dependencies
+    dependencies_check
+    [[ ! -L /boot/reos ]] || die 'Refusing a symlink installer directory'
+    exec 9>/run/lock/reos.lock
+    flock -n 9 || die 'Another reos process is running'
+    scratch
+    [[ ! -L /var/log/reos.log ]] || die 'Refusing a symlink preparation log'
+    touch /var/log/reos.log; chmod 600 /var/log/reos.log; LOG_ACTIVE=1
+    mirrors
+    resolve_suite
+    detect_arch
+    detect_disk
+    detect_network
+    preserve_partitions
+    Password=${Password:-$(openssl rand -hex 12)}
+    PasswordHash=$(printf '%s\n' "$Password" | openssl passwd -6 -stdin)
+    if [[ -n $AuthorizedKeysURL ]]; then
+        prepare_keys
+    fi
+    if [[ -n $PostInstall ]]; then
+        case $PostInstall in
+            http://*|https://*) fetch "$PostInstall" "$WORK/post-install" 1048576 || die 'Cannot fetch post-install script';;
+            *) read_local "$PostInstall" > "$WORK/post-install";;
+        esac
+        PostInstallB64=$(base64 -w0 "$WORK/post-install")
+    fi
+    local base
+    DownloadBases=()
+    for base in "${Mirrors[@]}"; do DownloadBases+=("$base/dists/$Suite/main/installer-$Arch/current/images/netboot/debian-installer/$Arch"); done
+    SelectedMirror=${Mirrors[0]}
+    message 'Downloading and verifying installer kernel and initrd ...'
+    installer_download_set "$WORK" linux initrd.gz
+    # Use the authenticated installer mirror for the target package repository.
+    SelectedMirror=${DownloadMirror%%/dists/*}
+    if (( Firmware )); then
+        local saved_bases=("${DownloadBases[@]}")
+        DownloadBases=("https://cdimage.debian.org/cdimage/unofficial/non-free/firmware/$Suite/current")
+        installer_download firmware.cpio.gz "$WORK/firmware.cpio.gz"
+        DownloadBases=("${saved_bases[@]}")
+    fi
+    configure_payload
+    InitrdRoot=$WORK/initrd
+    mkdir "$InitrdRoot"
+    # Signed Debian initrds contain relative archive names. Validate before extraction.
+    gzip -dc "$WORK/initrd.gz" > "$WORK/initrd.cpio"
+    cpio -it --quiet < "$WORK/initrd.cpio" > "$WORK/initrd.names"
+    if grep -Eq '(^/|(^|/)\.\.(/|$))' "$WORK/initrd.names"; then die 'Unsafe path in installer initrd'; fi
+    (cd "$InitrdRoot"; cpio -idmu --quiet --no-absolute-filenames < "$WORK/initrd.cpio")
+    if (( InstallerSSH )); then message 'Preparing installer SSH components ...'; inject_udebs; fi
+    # Payload lives in a separate archive appended after the original initrd.
+    mkdir "$WORK/payload"
+    write_payload "$WORK/payload"
+    (cd "$InitrdRoot"; find . -print0 | cpio --null -o -H newc --quiet | gzip -1) > "$WORK/final-initrd.gz"
+    (cd "$WORK/payload"; find . -print0 | cpio --null -o -H newc --quiet | gzip -1) >> "$WORK/final-initrd.gz"
+    local needed available
+    needed=$(du -ck "$WORK/linux" "$WORK/final-initrd.gz" "$WORK"/firmware.cpio.gz 2>/dev/null | tail -n1 | awk '{print $1}' || true)
+    available=$(df -Pk /boot | awk 'END {print $4}')
+    (( available > needed+10240 )) || die 'Insufficient free space in /boot'
+    summary
+    if (( !Yes )); then
+        local answer=
+        printf '\nNext boot will repartition %s and erase the current system. Continue? [y/N]: ' "$Disk"
+        if ! read -r answer < /dev/tty; then die 'Confirmation needs a terminal; use --yes for unattended execution'; fi
+        case ${answer,,} in y|yes) ;; *) message 'Canceled; boot configuration unchanged.'; return 0;; esac
+    fi
+    commit_boot
+    message 'Preparation complete; one-time Debian installer boot configured.'
+    completion_banner
+    if (( RebootNow )); then sync; reboot; fi
+}
+
+# Cancel a staged installation and remove managed boot files.
+reset() {
+    (( EUID == 0 )) || die 'Root privileges required'
+    need update-grub; need grub-editenv; need flock
+    exec 9>/run/lock/reos.lock; flock -n 9 || die 'Another reos process is running'
+    scratch
+    [[ ! -L /boot/reos ]] || die 'Refusing a symlink installer directory'
+    if [[ -f /etc/grub.d/40_custom ]]; then
+        strip_grub /etc/grub.d/40_custom > "$WORK/custom"
+        install -m755 "$WORK/custom" /etc/grub.d/40_custom
+    fi
+    rm -f /etc/default/grub.d/zz-reos.cfg
+    local env next
+    for env in /boot/grub/grubenv /boot/grub2/grubenv; do
+        [[ -f $env ]] || continue
+        next=$(grub-editenv "$env" list | sed -n 's/^next_entry=//p')
+        case $next in reos|'Debian Installer (reos)') grub-editenv "$env" unset next_entry;; esac
+    done
+    update-grub
+    rm -rf /boot/reos
+    message 'Reinstallation canceled; installer entry and files removed.'
+}
+
+# --- Command dispatch ---
+
+# Dispatch commands and the selected installation workflow.
+main() {
+    (( BASH_VERSINFO[0] >= 4 )) || die 'Bash 4 or newer required'
+    defaults
+    case ${1:-} in
+        status) (( $# == 1 )) || die 'status takes no arguments'; status; return;;
+        logs) (( $# <= 2 )) || die 'logs accepts one log type'; logs "${2:-reos}"; return;;
+        reset) (( $# == 1 )) || die 'reset takes no arguments'; reset; return;;
+    esac
+    parse "$@"
+    validate
+    if (( DryRun )); then preview; else prepare; fi
+}
+
+# --- Embedded installer resources ---
+
+# Emit post-upgrade cleanup and removal of temporary ReOS state.
+render_cleanup_script() {
+    cat <<'REOS_SCRIPT'
+#!/bin/sh
+set -u
+mkdir -p /var/lib/reos
+LOG=/var/log/reos-cleanup.log
+exec >>"$LOG" 2>&1
+export DEBIAN_FRONTEND=noninteractive
+
+# Record the failed installation step and exit.
+fail() {
+    printf 'failed: cleanup (%s)\n' "$1" > /var/lib/reos/cleanup-status
+    systemctl disable reos-cleanup.service 2>/dev/null || true
+    exit "$1"
+}
+apt-get autoremove --purge -y || fail $?
+apt-get clean || fail $?
+rm -f /etc/apt/apt.conf.d/80reos-download-retries
+printf 'complete\n' > /var/lib/reos/cleanup-status
+systemctl disable reos-cleanup.service 2>/dev/null || true
+rm -f /etc/systemd/system/reos-cleanup.service /etc/systemd/system/multi-user.target.wants/reos-cleanup.service
+rm -rf /root/.reos
+systemctl daemon-reload 2>/dev/null || true
+rm -f "$LOG"
+rm -rf /var/lib/reos
+REOS_SCRIPT
+}
+
+# Emit first-boot tuning, post-install commands, swap, and cleanup.
+render_firstboot_script() {
+    cat <<'REOS_SCRIPT'
+#!/bin/sh
+set -u
+mkdir -p /var/lib/reos
+LOG=/var/log/reos-firstboot.log
+exec >>"$LOG" 2>&1
+step=starting
+cleanup_pending=0
+
+# Record the failed installation step and exit.
+fail() {
+    code=$1
+    printf 'reos: failed: %s (%s)\n' "$step" "$code" >&2
+    printf 'failed: %s (%s)\n' "$step" "$code" > /var/lib/reos/firstboot-status
+    systemctl disable reos-firstboot.service 2>/dev/null || true
+    exit "$code"
+}
+printf 'running\n' > /var/lib/reos/firstboot-status
+export DEBIAN_FRONTEND=noninteractive
+i=0
+while [ "$i" -lt 30 ]; do
+    getent hosts deb.debian.org >/dev/null 2>&1 && break
+    i=$((i + 1))
+    sleep 2
+done
+if [ -d /root/.reos/optimize ]; then
+    for f in /root/.reos/optimize/*.sh; do
+        [ -f "$f" ] || continue
+        step="optimize/${f##*/}"
+        sh "$f" || fail $?
+    done
+fi
+REOS_SCRIPT
+    if [[ -n ${PostInstallB64:-} && ${PostInstallB64:-} != 0 ]]; then
+        cat <<'REOS_SCRIPT'
+
+step=post-install
+REOS_SCRIPT
+        printf 'echo %s | base64 -d > /root/.reos/post-install.sh || fail $?\n' "${PostInstallB64:-}"
+        cat <<'REOS_SCRIPT'
+chmod 700 /root/.reos/post-install.sh
+sh /root/.reos/post-install.sh || fail $?
+rm -f /root/.reos/post-install.sh
+REOS_SCRIPT
+    fi
+    if [[ -n ${Swap:-} && ${Swap:-} != 0 ]]; then
+        cat <<'REOS_SCRIPT'
+
+step=swap
+if ! swapon --show --noheadings 2>/dev/null | grep -q .; then
+    : > /swapfile
+REOS_SCRIPT
+        printf '    fallocate -l %s /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=%s 2>/dev/null || fail $?\n' "${SwapSize:-}" "${SwapMB:-}"
+        cat <<'REOS_SCRIPT'
+    chmod 600 /swapfile
+    mkswap /swapfile || fail $?
+    swapon /swapfile || fail $?
+    grep -q '^/swapfile' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+fi
+REOS_SCRIPT
+    fi
+    cat <<'REOS_SCRIPT'
+
+if [ -x /root/.reos/cleanup.sh ]; then
+    running="$(uname -r)"
+    newest="$(ls /boot/vmlinuz-* 2>/dev/null | sed 's|.*/vmlinuz-||' | sort -V | tail -n 1)"
+    if [ -n "$newest" ] && [ "$newest" != "$running" ]; then
+        cat > /etc/systemd/system/reos-cleanup.service <<'UNIT'
+[Unit]
+Description=reos post-upgrade cleanup
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/root/.reos/cleanup.sh
+[Service]
+Type=oneshot
+ExecStart=/root/.reos/cleanup.sh
+[Install]
+WantedBy=multi-user.target
+UNIT
+        ln -sf /etc/systemd/system/reos-cleanup.service /etc/systemd/system/multi-user.target.wants/reos-cleanup.service
+        printf 'pending: reboot into %s\n' "$newest" > /var/lib/reos/cleanup-status
+        cleanup_pending=1
+    else
+        step=cleanup
+        sh /root/.reos/cleanup.sh || fail $?
+    fi
+fi
+mkdir -p /var/lib/reos
+printf 'complete\n' > /var/lib/reos/firstboot-status
+systemctl disable reos-firstboot.service 2>/dev/null || true
+rm -f /etc/systemd/system/reos-firstboot.service /etc/systemd/system/multi-user.target.wants/reos-firstboot.service
+rm -f /root/.reos/firstboot.sh
+rm -rf /root/.reos/optimize
+rmdir /root/.reos 2>/dev/null || true
+rm -f /var/log/reos-installer-ssh.log
+rm -rf /var/log/installer
+rm -f "$LOG"
+systemctl daemon-reload 2>/dev/null || true
+if [ "$cleanup_pending" -eq 0 ]; then
+    rm -rf /var/lib/reos
+fi
+REOS_SCRIPT
+}
+
+# Emit the service that normalizes target interface names.
+render_interface_service() {
+    cat <<'REOS_SCRIPT'
+[Unit]
+Description=Fix network interface name before ifup
+ConditionPathExists=/root/.reos/fix-eth-name.sh
+DefaultDependencies=no
+After=systemd-udev-trigger.service
+Before=networking.service
+Before=network.target
+
+[Service]
+Type=oneshot
+StandardOutput=journal+console
+StandardError=journal+console
+ExecStart=/bin/bash /root/.reos/fix-eth-name.sh
+ExecStart=/bin/rm -f /root/.reos/fix-eth-name.sh
+ExecStart=/bin/rm -f /etc/systemd/system/reos-fix-eth-name.service
+ExecStart=/bin/rm -f /etc/systemd/system/multi-user.target.wants/reos-fix-eth-name.service
+
+[Install]
+WantedBy=multi-user.target
+REOS_SCRIPT
+}
+
+# Emit interface renaming while preserving routes and IPv6 settings.
+render_interface_script() {
+    cat <<'REOS_SCRIPT'
+#!/bin/bash
+# Generated by reos.
+set -eu
+
+IFACES=/etc/network/interfaces
+SYSFS=/sys/class/net
+
+[ -f "$IFACES" ] || exit 0
+
+# Write an interface diagnostic message.
+log() { echo "fix-eth-name: $*" >&2; }
+
+# List available network devices.
+list_devs() {
+    ls "$SYSFS" 2>/dev/null | grep -vx 'lo' || true
+}
+
+old=
+stable=0
+waited=0
+while :; do
+    cur=$(list_devs)
+    if [ -n "$cur" ] && [ "$old" = "$cur" ]; then
+        stable=$((stable + 1))
+    else
+        stable=0
+    fi
+    old=$cur
+    if [ -n "$cur" ] && [ "$stable" -ge 10 ]; then
+        break
+    fi
+    if [ -z "$cur" ] && [ "$waited" -ge 60 ]; then
+        log "No network interface appeared within 60 seconds; giving up"
+        exit 1
+    fi
+    waited=$((waited + 1))
+    sleep 1
+done
+
+# Find the interface associated with a hardware address.
+get_ethx_by_mac() {
+    want=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+    [ -n "$want" ] || return 1
+    for dev in $(list_devs); do
+        if [ -e "$SYSFS/$dev/master" ]; then
+            continue
+        fi
+        if [ ! -r "$SYSFS/$dev/address" ]; then
+            continue
+        fi
+        addr=$(tr '[:upper:]' '[:lower:]' <"$SYSFS/$dev/address")
+        if [ "$addr" = "$want" ]; then
+            printf '%s' "$dev"
+            return 0
+        fi
+    done
+    return 1
+}
+
+tmp=$IFACES.reos-tmp
+rm -f "$tmp"
+
+ethx=
+while IFS= read -r line || [ -n "$line" ]; do
+    keep=1
+    case "$line" in
+    '# mac '*)
+        mac=${line#'# mac '}
+        ethx=$(get_ethx_by_mac "$mac" || true)
+        if [ -z "$ethx" ]; then
+            if [ "$(list_devs | wc -l)" -eq 1 ]; then
+                ethx=$(list_devs)
+                log "MAC $mac not found; using the only interface: $ethx"
+            else
+                log "MAC $mac not found; retaining the existing configuration"
+            fi
+        else
+            log "MAC $mac -> $ethx"
+        fi
+        keep=0
+        ;;
+    esac
+    if [ "$keep" -eq 1 ] && [ -n "$ethx" ]; then
+        case "$line" in
+        'iface '* | 'auto '* | 'allow-hotplug '*)
+            oldname=$(printf '%s' "$line" | awk '{print $2}')
+            if [ -n "$oldname" ] && [ "$oldname" != "lo" ] && [ "$oldname" != "$ethx" ]; then
+                line=$(printf '%s' "$line" | awk -v d="$ethx" '{$2 = d; print}')
+            fi
+            ;;
+        *' dev '*)
+            line=$(printf '%s' "$line" | sed -E "s/( dev )[^ ]+/\1$ethx/g")
+            ;;
+        *'net.ipv6.conf.'*)
+            line=$(printf '%s' "$line" | sed -E "s/net\.ipv6\.conf\.[^ ]+\.(accept_ra|autoconf)=/net.ipv6.conf.$ethx.\1=/g")
+            ;;
+        esac
+    fi
+    if [ "$keep" -eq 1 ]; then
+        printf '%s\n' "$line" >>"$tmp"
+    fi
+done <"$IFACES"
+
+if [ -s "$tmp" ]; then
+    cat "$tmp" >"$IFACES"
+fi
+rm -f "$tmp"
+REOS_SCRIPT
+}
+
+# Emit the early installer hook for SSH and diagnostics.
+render_installer_early_script() {
+    cat <<'REOS_SCRIPT'
+#!/bin/sh
+# Generated by reos.
+set -u
+
+if [ -x /reos-assets/installer-ssh.sh ]; then
+    sh /reos-assets/installer-ssh.sh || true
+fi
+
+if [ -f /reos-assets/post-base-installer.sh ]; then
+    mkdir -p /usr/lib/post-base-installer.d
+    cp /reos-assets/post-base-installer.sh /usr/lib/post-base-installer.d/reos-apt
+    chmod 0755 /usr/lib/post-base-installer.d/reos-apt
+fi
+
+exit 0
+REOS_SCRIPT
+}
+
+# Emit installer networking for off-subnet gateways and static IPv6.
+render_installer_network_script() {
+    cat <<REOS_NETWORK
+#!/bin/sh
+# Off-subnet IPv4 gateways require a host route; netcfg's subnet widening
+# changes the provider's prefix. Also handles static IPv6-only installation.
+set -eu
+ip link set dev '${Interface:-}' up
+REOS_NETWORK
+    if [[ -n ${IP:-} && ${IP:-} != 0 ]]; then
+        cat <<REOS_NETWORK
+
+ip -4 addr replace '${IP:-}/${IPPrefix:-}' dev '${Interface:-}'
+ip -4 route replace '${Gateway:-}/32' dev '${Interface:-}'
+ip -4 route replace default via '${Gateway:-}' dev '${Interface:-}' onlink
+REOS_NETWORK
+    fi
+    printf '\n'
+    if [[ -n ${InstallerV6Interface:-} && ${InstallerV6Interface:-} != 0 ]]; then
+        printf "\nip link set dev '%s' up\n" "$InstallerV6Interface"
+    fi
+    printf '\n'
+    if [[ -n ${InstallerV6Address:-} && ${InstallerV6Address:-} != 0 ]]; then
+        local v6_interface=${Interface:-}
+        if [[ -n ${InstallerV6Interface:-} && ${InstallerV6Interface:-} != 0 ]]; then
+            v6_interface=$InstallerV6Interface
+        fi
+        cat <<REOS_NETWORK
+
+v6_iface='$v6_interface'
+ip -6 addr replace '${InstallerV6Address:-}/${InstallerV6Prefix:-}' dev "\$v6_iface"
+REOS_NETWORK
+        if [[ -n ${InstallerV6Gateway:-} && ${InstallerV6Gateway:-} != 0 ]]; then
+            cat <<REOS_NETWORK
+
+ip -6 route replace '${InstallerV6Gateway:-}/128' dev "\$v6_iface"
+ip -6 route replace default via '${InstallerV6Gateway:-}' dev "\$v6_iface" onlink
+REOS_NETWORK
+        fi
+    fi
+    cat <<'REOS_NETWORK'
+
+cat > /etc/resolv.conf <<'RESOLV'
+REOS_NETWORK
+    printf '%sRESOLV\n' "${ResolvConf:-}"
+    cat <<REOS_NETWORK
+printf '%s\n' '${Hostname:-}' > /etc/hostname
+hostname '${Hostname:-}'
+mkdir -p /etc/network
+cat > /etc/network/interfaces <<'IFACES'
+REOS_NETWORK
+    printf '%sIFACES\n' "${Interfaces:-}"
+    printf 'exit 0\n'
+}
+
+# Emit early security repository setup and APT retry settings.
+render_installer_apt_script() {
+    cat <<'REOS_SCRIPT'
+#!/bin/sh
+# Generated by reos.
+set -u
+
+sources=/target/etc/apt/sources.list
+sources_dir=/target/etc/apt/sources.list.d
+apt_config_dir=/target/etc/apt/apt.conf.d
+
+if ! mkdir -p "$apt_config_dir"; then
+    echo 'reos: Cannot create target APT configuration directory' >&2
+    exit 1
+fi
+if ! cat >"$apt_config_dir/80reos-download-retries" <<'APTCONF'
+Acquire::Retries "3";
+Acquire::http::Timeout "30";
+Acquire::https::Timeout "30";
+APTCONF
+then
+    echo 'reos: Cannot write target APT download retry configuration' >&2
+    exit 1
+fi
+
+if [ -f "$sources" ]; then
+REOS_SCRIPT
+    printf "    grep -qF '%s' \"\$sources\" && exit 0\\n" "${SecurityRepo:-}"
+    cat <<REOS_SCRIPT
+    printf '%s\n' 'deb ${SecurityRepo:-} ${SecuritySuite:-} main' >>"\$sources" || exit 0
+REOS_SCRIPT
+    cat <<'REOS_SCRIPT'
+elif ls "$sources_dir"/*.sources >/dev/null 2>&1; then
+REOS_SCRIPT
+    printf "    if ! grep -qsF '%s' \"\$sources_dir\"/*.sources; then\\n" "${SecurityRepo:-}"
+    cat <<'REOS_SCRIPT'
+        mkdir -p "$sources_dir" || exit 0
+        {
+            echo 'Types: deb'
+REOS_SCRIPT
+    printf "            echo 'URIs: %s'\\n" "${SecurityRepo:-}"
+    printf "            echo 'Suites: %s'\\n" "${SecuritySuite:-}"
+    cat <<'REOS_SCRIPT'
+            echo 'Components: main'
+        } >"$sources_dir/reos-early.sources" || exit 0
+    fi
+else
+    echo 'reos: APT source configuration not found; skipping security repository preparation' >&2
+    exit 0
+fi
+
+if ! chroot /target apt-get update >/dev/null 2>&1; then
+    echo 'reos: Security repository refresh failed; continuing installation (pkgsel will retry upgrades)' >&2
+fi
+exit 0
+REOS_SCRIPT
+}
+
+# Emit installer SSH access, supervision, and a privileged console.
+render_installer_ssh_script() {
+    cat <<'REOS_SCRIPT'
+#!/bin/sh
+# Generated by reos.
+set -u
+
+REOS_SCRIPT
+    printf 'PORT=%s\n' "${SSHPort:-}"
+    printf 'USER_NAME=%s\n' "${Username:-}"
+    cat <<'REOS_SCRIPT'
+PASS_FILE=/configs/reos-installer-pass
+KEYS_FILE=/configs/reos-installer-keys
+
+# Keep installer SSH running during installation.
+supervise() {
+    mkdir /run/reos-sshd.lock 2>/dev/null || exit 0
+    while :; do
+        /usr/sbin/sshd -D -e -p "$PORT" >>/var/log/reos-installer-ssh.log 2>&1
+        sleep 5
+    done
+}
+
+if [ "${1:-}" = "--supervise" ]; then
+    supervise
+    exit 0
+fi
+
+mkdir -p /etc/ssh /run/sshd /var/log
+chmod 0755 /run/sshd
+
+grep -qs '^sshd:' /etc/passwd ||
+    echo 'sshd:*:100:65534::/run/sshd:/bin/false' >>/etc/passwd
+grep -qs '^sshd:' /etc/group ||
+    echo 'sshd:*:65534:' >>/etc/group
+
+hash=$(cat "$PASS_FILE" 2>/dev/null || true)
+ROOT_SHELL=0
+
+# Create the account required for installer SSH.
+ensure_account() {
+    name=$1
+    uid=$2
+    home=$3
+    grep -qs "^$name:" /etc/passwd ||
+        echo "$name:*:$uid:$uid:$name:$home:/bin/sh" >>/etc/passwd
+    grep -qs "^$name:" /etc/group ||
+        echo "$name:*:$uid:" >>/etc/group
+    if [ -n "$hash" ]; then
+        if grep -qs "^$name:" /etc/shadow; then
+            sed -i "s#^$name:[^:]*:#$name:$hash:#" /etc/shadow
+        else
+            echo "$name:$hash:19000:0:99999:7:::" >>/etc/shadow
+        fi
+    fi
+    mkdir -p "$home"
+}
+
+if [ "$USER_NAME" = root ]; then
+    ensure_account root 0 /
+else
+    ensure_account "$USER_NAME" 1000 "/home/$USER_NAME"
+    chown 1000:1000 "/home/$USER_NAME" 2>/dev/null || true
+    # The installer has no sudo package; expose a separate root shell through screen.
+    if command -v screen >/dev/null 2>&1 && [ -x /usr/bin/screen ]; then
+        screen -dmS reos-admin /bin/sh -c 'while :; do /bin/sh -i; sleep 1; done' >/dev/null 2>&1 || true
+        attempt=0
+        while [ "$attempt" -lt 5 ]; do
+            if screen -S reos-admin -X multiuser on >/dev/null 2>&1 &&
+                screen -S reos-admin -X acladd "$USER_NAME" >/dev/null 2>&1; then
+                chmod 4755 /usr/bin/screen && ROOT_SHELL=1
+                break
+            fi
+            attempt=$((attempt + 1))
+            sleep 1
+        done
+    fi
+fi
+
+if [ -s "$KEYS_FILE" ]; then
+    if [ "$USER_NAME" = root ]; then
+        home=/
+    else
+        home="/home/$USER_NAME"
+    fi
+    mkdir -p "$home/.ssh"
+    chmod 700 "$home/.ssh"
+    cat "$KEYS_FILE" >"$home/.ssh/authorized_keys"
+    chmod 600 "$home/.ssh/authorized_keys"
+    if [ "$USER_NAME" != root ]; then
+        chown -R 1000:1000 "$home/.ssh" 2>/dev/null || true
+    fi
+fi
+
+if [ "$USER_NAME" = root ]; then
+    root_login=yes
+else
+    root_login=prohibit-password
+fi
+if [ -s "$KEYS_FILE" ]; then
+    password_auth=no
+else
+    password_auth=yes
+fi
+
+cat >/etc/ssh/sshd_config <<EOF
+Port $PORT
+PermitRootLogin $root_login
+PasswordAuthentication $password_auth
+KbdInteractiveAuthentication no
+UseDNS no
+PrintMotd yes
+EOF
+
+cat >/etc/motd <<'EOF'
+========================================
+ reos: Debian installer environment
+
+ View installer logs:
+   tail -fn+1 /var/log/syslog
+
+ View kernel logs:
+   dmesg -w
+
+EOF
+
+if [ -n "${STY:-}" ] && [ -x /usr/bin/screen ]; then
+    if screen -X multiuser on 2>/dev/null; then
+        if [ "$USER_NAME" = root ]; then
+            attach="TERM=screen screen -x $STY"
+        else
+            chmod +s /usr/bin/screen 2>/dev/null || true
+            screen -X acladd "$USER_NAME" 2>/dev/null || true
+            attach="TERM=screen screen -x root/$STY"
+        fi
+        printf ' Attach to the installer (shared with the local console):\n   %s\n\n' "$attach" >>/etc/motd
+    fi
+fi
+
+if [ "$USER_NAME" = root ]; then
+    cat >>/etc/motd <<'EOF'
+ Installer SSH is already root; no sudo command is needed.
+
+EOF
+elif [ "$ROOT_SHELL" -eq 1 ]; then
+    cat >>/etc/motd <<'EOF'
+ Open a privileged installer shell:
+   TERM=screen screen -x root/reos-admin
+
+EOF
+else
+    cat >>/etc/motd <<'EOF'
+ A privileged installer shell is unavailable in this session.
+
+EOF
+fi
+
+cat >>/etc/motd <<'EOF'
+ This session will disconnect and the machine will reboot after installation.
+========================================
+EOF
+
+ssh-keygen -A >/dev/null 2>&1 || true
+
+if ! { command -v screen >/dev/null 2>&1 &&
+    screen -dmS reos-sshd sh /reos-assets/installer-ssh.sh --supervise 2>/dev/null; }; then
+    if command -v nohup >/dev/null 2>&1; then
+        nohup sh /reos-assets/installer-ssh.sh --supervise >>/var/log/reos-installer-ssh.log 2>&1 &
+    else
+        (sh /reos-assets/installer-ssh.sh --supervise >>/var/log/reos-installer-ssh.log 2>&1 &)
+    fi
+fi
+
+exit 0
+REOS_SCRIPT
+}
+
+# Emit target APT, unattended upgrade, and time synchronization settings.
+render_target_package_config() {
+    cat <<'REOS_SCRIPT'
+mkdir -p "$TARGET/etc/apt/apt.conf.d"
+cat > "$TARGET/etc/apt/apt.conf.d/99-disable-kernel-protection" <<'APTCONF'
+APT::Protect-Kernels "false";
+APTCONF
+REOS_SCRIPT
+    if [[ -n ${Proxy:-} && ${Proxy:-} != 0 ]]; then
+        cat <<'REOS_SCRIPT'
+
+cat > "$TARGET/etc/apt/apt.conf.d/99reos-proxy" <<'APTPROXY'
+REOS_SCRIPT
+        printf 'Acquire::http::Proxy "%s";\n' "${AptProxy:-}"
+        printf 'Acquire::https::Proxy "%s";\n' "${AptProxy:-}"
+        cat <<'REOS_SCRIPT'
+APTPROXY
+chmod 600 "$TARGET/etc/apt/apt.conf.d/99reos-proxy"
+REOS_SCRIPT
+    fi
+    if [[ -n ${Unattended:-} && ${Unattended:-} != 0 ]]; then
+        cat <<'REOS_SCRIPT'
+
+mkdir -p "$TARGET/etc/apt/apt.conf.d"
+cat > "$TARGET/etc/apt/apt.conf.d/20auto-upgrades" <<'AUTOUPGRADE'
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+APT::Periodic::AutocleanInterval "7";
+AUTOUPGRADE
+REOS_SCRIPT
+    fi
+    if [[ -n ${NTP:-} && ${NTP:-} != 0 ]]; then
+        cat <<'REOS_SCRIPT'
+
+if [ ! -e "$TARGET/usr/lib/systemd/system/systemd-timesyncd.service" ] &&
+    [ ! -e "$TARGET/lib/systemd/system/systemd-timesyncd.service" ]; then
+    if ! in-target env DEBIAN_FRONTEND=noninteractive \
+        apt-get install -y systemd-timesyncd >/dev/null 2>&1; then
+        echo "reos: systemd-timesyncd installation failed; NTP may not work" >&2
+    fi
+fi
+mkdir -p "$TARGET/etc/systemd"
+cat > "$TARGET/etc/systemd/timesyncd.conf" <<'TIMESYNC'
+[Time]
+REOS_SCRIPT
+        printf 'NTP=%s\n' "${NTP:-}"
+        cat <<'REOS_SCRIPT'
+TIMESYNC
+in-target systemctl enable systemd-timesyncd >/dev/null 2>&1 || true
+REOS_SCRIPT
+    fi
+}
+
+# Emit the service that runs target initialization on the first boot.
+render_firstboot_service() {
+    cat <<'REOS_SCRIPT'
+
+cat > "$TARGET/etc/systemd/system/reos-firstboot.service" <<'UNIT'
+[Unit]
+Description=One-time first-boot initialization
+After=network.target network-online.target
+Wants=network-online.target
+ConditionPathExists=/root/.reos/firstboot.sh
+
+[Service]
+Type=oneshot
+ExecStart=/root/.reos/firstboot.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+mkdir -p "$TARGET/etc/systemd/system/multi-user.target.wants"
+ln -sf /etc/systemd/system/reos-firstboot.service \
+    "$TARGET/etc/systemd/system/multi-user.target.wants/reos-firstboot.service"
+
+REOS_SCRIPT
+}
+
+# Emit target SSH authentication and sudo configuration.
+render_target_access() {
+    cat <<'REOS_SCRIPT'
+SSHD="$TARGET/etc/ssh/sshd_config"
+if [ -f "$SSHD" ]; then
+REOS_SCRIPT
+    cat <<REOS_SCRIPT
+    sed -i -E 's/^#?Port .*/Port ${SSHPort:-}/' "\$SSHD" || true
+REOS_SCRIPT
+    if [[ "${Username:-}" == root ]]; then
+        cat <<'REOS_SCRIPT'
+    sed -i -E 's/^#?PermitRootLogin .*/PermitRootLogin yes/' "$SSHD" || true
+REOS_SCRIPT
+    else
+        cat <<'REOS_SCRIPT'
+    sed -i -E 's/^#?PermitRootLogin .*/PermitRootLogin prohibit-password/' "$SSHD" || true
+REOS_SCRIPT
+    fi
+    if [[ -n ${AuthorizedKeys:-} && ${AuthorizedKeys:-} != 0 ]]; then
+        cat <<'REOS_SCRIPT'
+    sed -i -E 's/^#?PasswordAuthentication .*/PasswordAuthentication no/' "$SSHD" || true
+REOS_SCRIPT
+    fi
+    cat <<'REOS_SCRIPT'
+fi
+REOS_SCRIPT
+    if [[ -n ${AuthorizedKeys:-} && ${AuthorizedKeys:-} != 0 ]]; then
+        printf '\n'
+        printf 'mkdir -p "$TARGET%s/.ssh"\n' "${Home:-}"
+        printf 'chmod 700 "$TARGET%s/.ssh"\n' "${Home:-}"
+        printf "in-target sh -c 'echo %s | base64 -d > %s/.ssh/authorized_keys'\\n" "${KeysB64:-}" "${Home:-}"
+        printf 'in-target chmod 600 %s/.ssh/authorized_keys\n' "${Home:-}"
+        if [[ "${Username:-}" != root ]]; then
+            printf 'in-target chown -R %s:%s %s/.ssh || true\n' "${Username:-}" "${Username:-}" "${Home:-}"
+        fi
+    fi
+    if [[ "${Username:-}" != root ]]; then
+        printf '\n'
+        cat <<REOS_SCRIPT
+printf '%s\n' '${Username:-} ALL=(ALL:ALL) NOPASSWD:ALL' > "\$TARGET/etc/sudoers.d/90-user-${Username:-}"
+REOS_SCRIPT
+        printf 'chmod 440 "$TARGET/etc/sudoers.d/90-user-%s"\n' "${Username:-}"
+    fi
+}
+
+# Emit target network configuration and preserved partition mounts.
+render_target_network() {
+    if [[ -n ${Interfaces:-} && ${Interfaces:-} != 0 ]]; then
+        cat <<'REOS_SCRIPT'
+
+mkdir -p "$TARGET/etc/network"
+cat > "$TARGET/etc/network/interfaces" <<'IFACES'
+REOS_SCRIPT
+        printf '%sIFACES\n' "${Interfaces:-}"
+        cat <<'REOS_SCRIPT'
+
+if [ -f "$TARGET/etc/init.d/networking" ]; then
+    in-target systemctl enable networking >/dev/null 2>&1 || true
+fi
+REOS_SCRIPT
+    fi
+    if [[ -n ${ResolvConf:-} && ${ResolvConf:-} != 0 ]]; then
+        cat <<'REOS_SCRIPT'
+
+if [ ! -L "$TARGET/etc/resolv.conf" ]; then
+cat > "$TARGET/etc/resolv.conf" <<'RESOLV'
+REOS_SCRIPT
+        printf '%sRESOLV\n' "${ResolvConf:-}"
+        cat <<'REOS_SCRIPT'
+fi
+REOS_SCRIPT
+    fi
+    if (( ${#KeepFstab[@]} > 0 )); then
+        cat <<'REOS_SCRIPT'
+
+cat >> "$TARGET/etc/fstab" <<'FSTAB'
+REOS_SCRIPT
+        for row in "${KeepFstab[@]}"; do
+            IFS='|' read -r PartUUID MountPoint FSType Pass <<< "$row"
+            printf 'PARTUUID=%s %s %s defaults,nofail 0 %s\n' "${PartUUID:-}" "${MountPoint:-}" "${FSType:-}" "${Pass:-}"
+        done
+        cat <<'REOS_SCRIPT'
+FSTAB
+REOS_SCRIPT
+        for row in "${KeepFstab[@]}"; do
+            IFS='|' read -r PartUUID MountPoint FSType Pass <<< "$row"
+            printf 'mkdir -p "$TARGET%s"\n' "${MountPoint:-}"
+        done
+    fi
+}
+
+# Emit the installer completion script for the mounted target.
+render_installer_finish_script() {
+    cat <<'REOS_SCRIPT'
+#!/bin/sh
+set -eu
+TARGET=/target
+ASSETS=/reos-assets
+
+# Keep the selected hostname even when DHCP or reverse DNS supplied a name.
+REOS_SCRIPT
+    cat <<REOS_SCRIPT
+printf '%s\n' '${Hostname:-}' > "\$TARGET/etc/hostname"
+REOS_SCRIPT
+    cat <<'REOS_SCRIPT'
+sed -i '/^127\.0\.1\.1[[:space:]]/d' "$TARGET/etc/hosts"
+REOS_SCRIPT
+    cat <<REOS_SCRIPT
+printf '127.0.1.1\t%s\n' '${Hostname:-}' >> "\$TARGET/etc/hosts"
+REOS_SCRIPT
+    cat <<'REOS_SCRIPT'
+
+mkdir -p "$TARGET/root/.reos"
+cp "$ASSETS/firstboot.sh" "$TARGET/root/.reos/firstboot.sh"
+cp "$ASSETS/fix-eth-name.sh" "$TARGET/root/.reos/fix-eth-name.sh"
+chmod 755 "$TARGET/root/.reos/fix-eth-name.sh"
+mkdir -p "$TARGET/etc/systemd/system/multi-user.target.wants"
+cp "$ASSETS/fix-eth-name.service" "$TARGET/etc/systemd/system/reos-fix-eth-name.service"
+chmod 644 "$TARGET/etc/systemd/system/reos-fix-eth-name.service"
+ln -sf /etc/systemd/system/reos-fix-eth-name.service \
+    "$TARGET/etc/systemd/system/multi-user.target.wants/reos-fix-eth-name.service"
+chmod 755 "$TARGET/root/.reos/firstboot.sh"
+if [ -d "$ASSETS/optimize" ]; then
+    mkdir -p "$TARGET/root/.reos/optimize"
+    cp "$ASSETS"/optimize/*.sh "$TARGET/root/.reos/optimize/"
+    chmod 755 "$TARGET/root/.reos/optimize/"*.sh
+fi
+if [ -x "$ASSETS/cleanup.sh" ]; then
+    cp "$ASSETS/cleanup.sh" "$TARGET/root/.reos/cleanup.sh"
+    chmod 755 "$TARGET/root/.reos/cleanup.sh"
+fi
+
+REOS_SCRIPT
+    render_target_package_config
+    render_firstboot_service
+    render_target_access
+    render_target_network
+    cat <<'REOS_SCRIPT'
+if ! in-target env DEBIAN_FRONTEND=noninteractive apt-get autoremove --purge -y; then
+    echo "reos: installation cleanup failed; it will be retried on first boot" >&2
+fi
+
+exit 0
+REOS_SCRIPT
+}
+
+# Emit target kernel resource and networking tuning.
+render_sysctl_script() {
+    cat <<'REOS_SCRIPT'
+#!/bin/sh
+# Generated by reos.
+set -u
+
+cat > /etc/sysctl.d/99-sysctl.conf <<'EOF'
+# Generated by reos.
+fs.file-max                     = 2097152
+kernel.pid_max                  = 4194304
+vm.max_map_count                = 262144
+fs.inotify.max_user_watches     = 1048576
+fs.inotify.max_user_instances   = 8192
+
+vm.swappiness                   = 10
+vm.vfs_cache_pressure           = 50
+
+net.core.somaxconn              = 65535
+net.ipv4.tcp_max_syn_backlog    = 65535
+net.core.netdev_max_backlog     = 16384
+net.ipv4.tcp_tw_reuse           = 1
+net.ipv4.tcp_abort_on_overflow  = 1
+
+net.core.default_qdisc          = fq
+net.ipv4.tcp_congestion_control = bbr
+net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_fastopen           = 3
+
+net.ipv4.tcp_no_metrics_save    = 1
+net.ipv4.tcp_ecn                = 0
+net.ipv4.tcp_frto               = 0
+net.ipv4.tcp_mtu_probing        = 0
+net.ipv4.tcp_rfc1337            = 1
+net.ipv4.tcp_sack               = 1
+net.ipv4.tcp_window_scaling     = 1
+net.ipv4.tcp_adv_win_scale      = 2
+net.ipv4.tcp_moderate_rcvbuf    = 1
+net.ipv4.tcp_fin_timeout        = 15
+net.ipv4.tcp_rmem               = 4096 87380 33554432
+net.ipv4.tcp_wmem               = 4096 65536 33554432
+net.core.rmem_max               = 33554432
+net.core.wmem_max               = 33554432
+net.ipv4.udp_rmem_min           = 8192
+net.ipv4.udp_wmem_min           = 8192
+net.ipv4.ip_local_port_range    = 1024 65535
+net.ipv4.tcp_timestamps         = 1
+
+net.ipv4.conf.all.rp_filter     = 0
+net.ipv4.conf.default.rp_filter = 0
+net.ipv4.ip_forward             = 1
+net.ipv6.conf.all.forwarding    = 1
+net.ipv6.conf.default.forwarding = 1
+net.ipv4.conf.all.route_localnet = 1
+EOF
+
+sysctl --system >/dev/null 2>&1 || true
+REOS_SCRIPT
+}
+
+# Emit target PAM and systemd resource limits.
+render_limits_script() {
+    cat <<'REOS_SCRIPT'
+#!/bin/sh
+# Generated by reos.
+set -u
+
+cat > /etc/security/limits.d/90-nofile.conf <<'LIM'
+# Generated by reos.
+* soft nofile 65535
+* hard nofile 65535
+* soft nproc 65535
+* hard nproc 65535
+root soft nofile 65535
+root hard nofile 65535
+root soft nproc 65535
+root hard nproc 65535
+LIM
+
+install -d -m 0755 /etc/systemd/system.conf.d
+cat > /etc/systemd/system.conf.d/90-default-limits.conf <<'SCONF'
+[Manager]
+DefaultLimitNOFILE=65535
+DefaultLimitNPROC=65535
+SCONF
+systemctl daemon-reexec 2>/dev/null || true
+REOS_SCRIPT
+}
+
+# Emit target journal retention limits.
+render_journald_script() {
+    cat <<'REOS_SCRIPT'
+#!/bin/sh
+# Generated by reos.
+set -u
+
+cat > /etc/systemd/journald.conf <<'JOUR'
+[Journal]
+Storage=auto
+Compress=yes
+ForwardToSyslog=no
+SystemMaxUse=100M
+RuntimeMaxUse=30M
+MaxRetentionSec=7day
+RateLimitIntervalSec=30s
+RateLimitBurst=500
+JOUR
+systemctl restart systemd-journald 2>/dev/null || true
+journalctl --vacuum-size=100M >/dev/null 2>&1 || true
+journalctl --vacuum-time=7d >/dev/null 2>&1 || true
+REOS_SCRIPT
+}
+
+# Emit target log rotation defaults.
+render_logrotate_script() {
+    cat <<'REOS_SCRIPT'
+#!/bin/sh
+# Generated by reos.
+set -u
+
+cat > /etc/logrotate.conf <<'LOGROTATE'
+daily
+rotate 14
+maxsize 50M
+compress
+delaycompress
+dateext
+missingok
+notifempty
+include /etc/logrotate.d
+LOGROTATE
+REOS_SCRIPT
+}
+
+# Emit disk identity checks and partition preservation setup.
+render_disk_setup_script() {
+    cat <<'REOS_SCRIPT'
+#!/bin/sh
+# Generated by reos.
+set -u
+
+# Partman normally expands the final partition to consume the remaining space,
+# even when the recipe specifies a maximum. Honor fixed-size recipes instead.
+if [ -f /reos-assets/system-size ]; then
+    auto=/lib/partman/lib/auto-shared.sh
+    pattern='NEW_PARTITION $type $4 $free_space full ${1}000001'
+    if [ ! -f "$auto" ] || ! grep -Fq "$pattern" "$auto"; then
+        echo 'reos: unsupported partman implementation for --system-size' >&2
+        exit 1
+    fi
+    sed -i 's/NEW_PARTITION $type $4 $free_space full ${1}000001/NEW_PARTITION $type $4 $free_space beginning ${1}000001/' "$auto"
+fi
+
+cmdline=$(cat /proc/cmdline)
+
+# Read a named kernel command-line argument.
+getarg() {
+    for w in $cmdline; do
+        case "$w" in
+            "$1="*) printf '%s\n' "${w#*=}"; return 0 ;;
+        esac
+    done
+    return 1
+}
+
+disk_id=$(getarg reos_disk_id || true)
+root_uuid=$(getarg reos_root_partuuid || true)
+fallback=$(getarg reos_disk || true)
+keep=$(getarg reos_keep || true)
+
+# Normalize disk identifiers for comparison.
+normalize_id() {
+    tr 'A-F' 'a-f' | tr -d '{}' | sed 's/^0x//'
+}
+
+# Read disk identity in the installer environment.
+disk_ident() {
+    dev=$1
+    if command -v blkid >/dev/null 2>&1; then
+        id=$(blkid -s PTUUID -o value "$dev" 2>/dev/null | normalize_id)
+        if [ -n "$id" ]; then
+            printf '%s\n' "$id"
+            return 0
+        fi
+    fi
+    if command -v fdisk >/dev/null 2>&1; then
+        id=$(fdisk -l "$dev" 2>/dev/null | grep -i 'disk identifier' | tail -n 1 |
+            sed 's/.*: *//' | normalize_id)
+        if [ -n "$id" ]; then
+            printf '%s\n' "$id"
+            return 0
+        fi
+    fi
+    return 1
+}
+
+# Locate the installation disk by recorded identity.
+find_disk() {
+    if [ -n "$root_uuid" ] && [ -e "/dev/disk/by-partuuid/$root_uuid" ]; then
+        part=$(readlink -f "/dev/disk/by-partuuid/$root_uuid" 2>/dev/null) || part=""
+        if [ -n "$part" ]; then
+            name=${part##*/}
+            parent=$(basename "$(readlink -f "/sys/class/block/$name/.." 2>/dev/null)" 2>/dev/null)
+            if [ -n "$parent" ] && [ -b "/dev/$parent" ]; then
+                printf '%s\n' "/dev/$parent"
+                return 0
+            fi
+        fi
+    fi
+
+    if [ -n "$disk_id" ]; then
+        for d in /sys/block/*; do
+            name=${d##*/}
+            case "$name" in
+                loop*|sr*|ram*|nbd*|dm-*|md*) continue ;;
+            esac
+            id=$(disk_ident "/dev/$name" || true)
+            if [ -n "$id" ] && [ "$id" = "$disk_id" ]; then
+                printf '%s\n' "/dev/$name"
+                return 0
+            fi
+        done
+    fi
+
+    if [ -z "$disk_id" ] && [ -z "$root_uuid" ] &&
+        [ -n "$fallback" ] && [ -b "$fallback" ]; then
+        printf '%s\n' "$fallback"
+        return 0
+    fi
+    return 1
+}
+
+if command -v udevadm >/dev/null 2>&1; then
+    udevadm settle 2>/dev/null || true
+fi
+
+disk=$(find_disk || true)
+if [ -z "$disk" ]; then
+    echo "partman-early: Cannot locate target disk by identifier (id=${disk_id:-none} partuuid=${root_uuid:-none})" >&2
+    disk=/dev/reos-disk-not-found
+fi
+echo "partman-early: Target disk $disk"
+
+if command -v debconf-set >/dev/null 2>&1; then
+    debconf-set partman-auto/disk "$disk"
+    debconf-set grub-installer/bootdev "$disk"
+fi
+
+postinst=/var/lib/dpkg/info/bootstrap-base.postinst
+if [ -f "$postinst" ] && [ ! -f "$postinst.reos" ]; then
+    if cp -f "$postinst" "$postinst.reos"; then
+        {
+            echo 'rm -rf /target/boot/efi/*'
+            cat "$postinst.reos"
+        } > "$postinst"
+        chmod 755 "$postinst"
+    fi
+fi
+
+if [ -n "$keep" ]; then
+    if [ "$disk" = "/dev/reos-disk-not-found" ]; then
+        echo "partman-early: Partition preservation requires an available target disk; aborting" >&2
+        exit 1
+    fi
+    if ! command -v parted >/dev/null 2>&1; then
+        DEBIAN_FRONTEND=noninteractive anna-install parted-udeb || exit 1
+    fi
+    if ! command -v parted >/dev/null 2>&1; then
+        echo "partman-early: parted is unavailable; aborting" >&2
+        exit 1
+    fi
+
+    oldIFS=$IFS
+    IFS=','
+    for n in $keep; do
+        [ -n "$n" ] || continue
+        if [ ! -b "$disk$n" ] && [ ! -b "${disk}p$n" ]; then
+            echo "partman-early: Preserved partition $n does not exist; aborting" >&2
+            exit 1
+        fi
+    done
+    IFS=$oldIFS
+
+    numbers=$(parted -s "$disk" print 2>/dev/null | awk '/^ *[0-9]+/ {print $1}' | sort -rn)
+    for n in $numbers; do
+        case ",$keep," in
+            *",$n,"*) continue ;;
+        esac
+        echo "partman-early: Deleting partition $n"
+        parted -s "$disk" rm "$n" || true
+    done
+
+    if command -v partprobe >/dev/null 2>&1; then
+        partprobe "$disk" 2>/dev/null || true
+    fi
+fi
+
+exit 0
+REOS_SCRIPT
+}
+
+# Emit the Debian Installer answers for the selected configuration.
+render_preseed() {
+    cat <<'REOS_PRESEED'
+# Generated by reos.
+d-i debian-installer/language string en
+d-i debian-installer/country string US
+d-i debian-installer/locale string en_US.UTF-8
+d-i keyboard-configuration/xkb-keymap select us
+
+REOS_PRESEED
+    printf 'd-i netcfg/choose_interface select %s\n' "${Interface:-}"
+    if [[ -n ${Static:-} && ${Static:-} != 0 ]]; then
+        printf 'd-i netcfg/disable_autoconfig boolean true\n'
+        printf 'd-i netcfg/get_ipaddress string %s\n' "${IP:-}"
+        if [[ -n ${Netmask:-} && ${Netmask:-} != 0 ]]; then
+            printf 'd-i netcfg/get_netmask string %s\n' "${Netmask:-}"
+        fi
+        if [[ -n ${Gateway:-} && ${Gateway:-} != 0 ]]; then
+            printf 'd-i netcfg/get_gateway string %s\n' "${Gateway:-}"
+        fi
+        printf 'd-i netcfg/get_nameservers string %s\n' "${DNS:-}"
+        printf 'd-i netcfg/confirm_static boolean true\n'
+    else
+        printf 'd-i netcfg/get_nameservers string %s\n' "${DNS:-}"
+    fi
+    printf 'd-i netcfg/get_hostname string %s\n' "${Hostname:-}"
+    printf 'd-i netcfg/hostname string %s\n' "${Hostname:-}"
+    cat <<'REOS_PRESEED'
+d-i netcfg/get_domain string
+d-i hw-detect/load_firmware boolean true
+d-i preseed/early_command string sh /reos-assets/early.sh
+
+d-i mirror/country string manual
+REOS_PRESEED
+    printf 'd-i mirror/protocol string %s\n' "${MirrorProtocol:-}"
+    printf 'd-i mirror/%s/hostname string %s\n' "${MirrorProtocol:-}" "${MirrorHost:-}"
+    printf 'd-i mirror/%s/directory string %s\n' "${MirrorProtocol:-}" "${MirrorDir:-}"
+    printf 'd-i mirror/http/proxy string %s\n' "${AptProxy:-}"
+    printf 'd-i mirror/https/proxy string %s\n' "${AptProxy:-}"
+    printf 'd-i mirror/suite string %s\n' "${Suite:-}"
+    printf '\nd-i clock-setup/utc boolean true\n'
+    printf 'd-i time/zone string %s\n' "${Timezone:-}"
+    printf 'd-i clock-setup/ntp boolean true\n'
+    printf 'd-i clock-setup/ntp-server string %s\n' "${NTP:-}"
+    printf '\nd-i partman/early_command string sh /reos-assets/partman-early.sh\n'
+    printf 'd-i partman-auto/disk string %s\n' "${Disk:-}"
+    if (( ${#KeepParts[@]} > 0 )); then
+        printf 'd-i partman-auto/init_automatically_partition select biggest_free\n'
+    else
+        printf 'd-i partman-auto/method string regular\n'
+    fi
+    printf 'd-i partman-partitioning/choose_label string %s\n' "${DiskLabel:-}"
+    printf 'd-i partman-partitioning/default_label string %s\n' "${DiskLabel:-}"
+    cat <<'REOS_PRESEED'
+d-i partman/default_filesystem string ext4
+d-i partman-auto/expert_recipe string \
+    reos :: \
+REOS_PRESEED
+    if [[ -n ${EFI:-} && ${EFI:-} != 0 ]]; then
+        printf '        %s %s %s free \\\n' "${ESPSize:-}" "${ESPSize:-}" "${ESPSize:-}"
+        printf '            $iflabel{ gpt } \\\n'
+        if (( ${#KeepParts[@]} == 0 )); then
+            printf '            $reusemethod{ } \\\n'
+        fi
+        cat <<'REOS_PRESEED'
+            method{ efi } \
+            format{ } \
+        . \
+REOS_PRESEED
+    elif [[ ${DiskLabel:-} == gpt ]]; then
+        cat <<'REOS_PRESEED'
+        1 1 1 free \
+            $iflabel{ gpt } \
+            method{ biosgrub } \
+        . \
+REOS_PRESEED
+    fi
+    if [[ -n ${SystemSizeMB:-} && ${SystemSizeMB:-} != 0 ]]; then
+        printf '        %s %s %s $default_filesystem \\\n' "${SystemSizeMB:-}" "${SystemSizeMB:-}" "${SystemSizeMB:-}"
+    else
+        printf '        1075 4096 -1 $default_filesystem \\\n'
+    fi
+    cat <<'REOS_PRESEED'
+            method{ format } \
+            format{ } \
+            use_filesystem{ } \
+            $default_filesystem{ } \
+            mountpoint{ / } \
+        .
+d-i partman-auto/choose_recipe select reos
+d-i partman-basicfilesystems/no_swap boolean false
+d-i partman-partitioning/confirm_write_new_label boolean true
+d-i partman/choose_partition select finish
+d-i partman/confirm boolean true
+d-i partman/confirm_nooverwrite boolean true
+d-i partman-lvm/device_remove_lvm boolean true
+d-i partman-md/device_remove_md boolean true
+REOS_PRESEED
+    if [[ -n ${EFI:-} && ${EFI:-} != 0 ]]; then
+        printf 'd-i partman-efi/non_efi_system boolean true\n'
+    fi
+    local kernel="linux-image-${Arch:-}"
+    if [[ -n ${Kernel:-} && ${Kernel:-} != 0 ]]; then
+        kernel=$Kernel
+    fi
+    printf '\nd-i base-installer/kernel/image string %s\n\n' "$kernel"
+    cat <<'REOS_PRESEED'
+d-i apt-setup/contrib boolean false
+d-i apt-setup/non-free boolean false
+REOS_PRESEED
+    if [[ -n ${NonFreeFirmware:-} && ${NonFreeFirmware:-} != 0 ]]; then
+        printf 'd-i apt-setup/non-free-firmware boolean true\n'
+    fi
+    printf 'd-i apt-setup/enable-source-repositories boolean false\n'
+    printf 'd-i apt-setup/services-select multiselect updates\n'
+    if [[ -n ${SecurityRepo:-} && ${SecurityRepo:-} != 0 ]]; then
+        printf 'd-i apt-setup/local0/repository string %s %s main\n' "${SecurityRepo:-}" "${SecuritySuite:-}"
+        printf 'd-i apt-setup/local0/source boolean false\n'
+    fi
+    printf '\ntasksel tasksel/first multiselect ssh-server\n'
+    if [[ -n ${Install:-} && ${Install:-} != 0 ]]; then
+        printf 'd-i pkgsel/include string %s\n' "${Install:-}"
+    fi
+    printf 'd-i pkgsel/upgrade select full-upgrade\n'
+    printf 'popularity-contest popularity-contest/participate boolean false\n'
+    if [[ ${Username:-} == root ]]; then
+        printf 'd-i passwd/root-login boolean true\n'
+        printf 'd-i passwd/make-user boolean false\n'
+        printf 'd-i passwd/root-password-crypted password %s\n' "${PasswordHash:-}"
+    else
+        printf 'd-i passwd/root-login boolean false\n'
+        printf 'd-i passwd/make-user boolean true\n'
+        printf 'd-i passwd/user-fullname string %s\n' "${Username:-}"
+        printf 'd-i passwd/username string %s\n' "${Username:-}"
+        printf 'd-i passwd/user-password-crypted password %s\n' "${PasswordHash:-}"
+    fi
+    printf '\nd-i grub-installer/bootdev string %s\n' "${Disk:-}"
+    cat <<'REOS_PRESEED'
+d-i grub-installer/force-efi-extra-removable boolean true
+
+d-i preseed/late_command string sh /reos-assets/late.sh
+d-i finish-install/reboot_in_progress note
+REOS_PRESEED
+}
+
+if [[ ${BASH_SOURCE[0]:-} == "$0" || -z ${BASH_SOURCE[0]:-} ]]; then main "$@"; fi
