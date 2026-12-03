@@ -2070,7 +2070,6 @@ net.ipv4.tcp_abort_on_overflow  = 1
 net.core.default_qdisc          = fq
 net.ipv4.tcp_congestion_control = bbr
 net.ipv4.tcp_slow_start_after_idle = 0
-net.ipv4.tcp_fastopen           = 3
 
 net.ipv4.tcp_no_metrics_save    = 1
 net.ipv4.tcp_ecn                = 0
