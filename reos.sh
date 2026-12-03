@@ -2065,7 +2065,6 @@ net.core.somaxconn              = 65535
 net.ipv4.tcp_max_syn_backlog    = 65535
 net.core.netdev_max_backlog     = 16384
 net.ipv4.tcp_tw_reuse           = 1
-net.ipv4.tcp_abort_on_overflow  = 1
 
 net.core.default_qdisc          = fq
 net.ipv4.tcp_congestion_control = bbr
@@ -2078,7 +2077,7 @@ net.ipv4.tcp_mtu_probing        = 0
 net.ipv4.tcp_rfc1337            = 1
 net.ipv4.tcp_sack               = 1
 net.ipv4.tcp_window_scaling     = 1
-net.ipv4.tcp_adv_win_scale      = 2
+net.ipv4.tcp_adv_win_scale      = 1
 net.ipv4.tcp_moderate_rcvbuf    = 1
 net.ipv4.tcp_fin_timeout        = 15
 net.ipv4.tcp_rmem               = 4096 87380 33554432
