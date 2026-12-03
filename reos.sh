@@ -2086,7 +2086,7 @@ net.core.rmem_max               = 33554432
 net.core.wmem_max               = 33554432
 net.ipv4.udp_rmem_min           = 8192
 net.ipv4.udp_wmem_min           = 8192
-net.ipv4.ip_local_port_range    = 1024 65535
+net.ipv4.ip_local_port_range    = 32768 61000
 net.ipv4.tcp_timestamps         = 1
 
 net.ipv4.conf.all.rp_filter     = 0
